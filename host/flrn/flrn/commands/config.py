@@ -42,12 +42,12 @@ def _err_to_error(reply: dict, port: str, action: str,
     if err == "unknown_key":
         return ConfigError(
             f"unknown key {key!r} — §8 keys: channel, tx_power, "
-            "stats_period, rate, node_id, pmk")
+            "stats_period, rate, freq, sender_id, node_id, pmk")
     if err == "bad_value":
         return ConfigError(
             f"{action} on {port} rejected (bad_value): out of range or "
-            "malformed — channel is 1-13, tx_power clamps, pmk needs 32 "
-            "hex chars")
+            "malformed — channel is 1-13, rate is 260/520/1040, freq is "
+            "2400-2483, tx_power clamps, pmk needs 32 hex chars")
     if err == "write_only":
         return ConfigError(f"{action} on {port} refused: write_only key")
     if err == "unsupported_transport":
@@ -79,7 +79,10 @@ def validate_set_preconditions(bridges: list[Bridge], key: str, val,
         raise SystemExit(
             "pmk changes re-key the encrypted link on BOTH bridges and "
             "can lock you out — pass --yes to confirm")
-    if len(bridges) == 1 and key in ("channel", "pmk") and not force:
+    # channel/pmk/rate/freq all apply at BOOT: setting one on a single
+    # bridge leaves the pair running different radio parameters.
+    if len(bridges) == 1 and key in ("channel", "pmk", "rate", "freq") \
+            and not force:
         raise SystemExit(
             f"setting {key} on ONE bridge desyncs the pair — pass both "
             "bridges or --force")

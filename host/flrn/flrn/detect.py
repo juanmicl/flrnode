@@ -28,6 +28,9 @@ class Bridge:
     peer: str
     channel: int
     mode: str
+    tp: str = "espnow"  # boot "tp": absent = ESP-NOW, "flrc" (M4)
+    freq: int = 0       # FLRC boot fields (0 = not reported)
+    rate: int = 0
 
 
 def fw_version(fw: str) -> int:
@@ -96,6 +99,9 @@ def probe(port: str) -> Bridge:
                 peer=str(boot.get("peer", "")),
                 channel=int(boot.get("channel", 0)),
                 mode=str(boot.get("mode", "unknown")),
+                tp=str(boot.get("tp", "espnow")),
+                freq=int(boot.get("freq", 0)),
+                rate=int(boot.get("rate", 0)),
             )
         except (LinkTimeout, LinkError, OSError, ValueError) as e:
             # ValueError: boot line parsed but a field is malformed —

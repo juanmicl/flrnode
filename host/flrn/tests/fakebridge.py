@@ -33,6 +33,7 @@ STATS_KEYS = (
     "tx_frames", "tx_frags", "tx_retries", "tx_dropped", "tx_too_big",
     "tx_window_overflow", "meta_conflict", "rx_frags", "rx_delivered",
     "rx_dups", "rx_stale", "rx_window_overflow", "nak_sent", "ack_sent",
+    "o_dropped", "lbt_giveup", "airtime_ms", "rssi",
 )
 
 DEFAULT_MAC = "AABBCCDDEEFF"
@@ -62,6 +63,9 @@ class FakeBridge:
         self.tx_power = opts.get("tx_power", 17)
         self.stats_period = opts.get("stats_period", 5)
         self.node_id = opts.get("node_id", DEFAULT_MAC)
+        self.flrc = opts.get("flrc", False)  # M4 caps: rate/freq on, pmk off
+        self.rate = opts.get("rate", 260)
+        self.freq = opts.get("freq", 2440)
         self.on_data = None            # wired by FakeBridgePair
         self.connected = False
         self.resets_seen = 0
@@ -113,7 +117,11 @@ class FakeBridge:
                     + ch_raw
                     + b',"mac":"' + DEFAULT_MAC.encode()
                     + b'","peer":"' + DEFAULT_PEER.encode()
-                    + b'","warn":"dev keys"}')
+                    + b'","warn":"dev keys"')
+            if self.flrc:  # M4 t3s3_bridge boot fields
+                line += (b',"tp":"flrc","freq":' + str(self.freq).encode()
+                         + b',"rate":' + str(self.rate).encode())
+            line += b'}'
         try:
             os.write(self.master, line + b"\r\n")
         except OSError:
@@ -217,8 +225,10 @@ class FakeBridge:
             return
         cmd = req.get("cmd")
         if cmd == "stats":
-            stats = {k: 0 for k in STATS_KEYS
-                     if k not in self.opts.get("stats_omit", ())}
+            omit = self.opts.get("stats_omit", ())
+            stats = {k: 0 for k in STATS_KEYS if k not in omit}
+            if "rssi" not in omit:
+                stats["rssi"] = self.opts.get("rssi")  # null = no RSSI
             line = json.dumps({"stats": stats}, separators=(",", ":"))
             self._send_framed(line.encode())
             return
@@ -236,8 +246,13 @@ class FakeBridge:
             "tx_power": {"tx_power": self.tx_power},
             "stats_period": {"stats_period": self.stats_period},
             "node_id": {"node_id": self.node_id},
-            "rate": {"err": "unsupported_transport"},
-            "pmk": {"err": "write_only"},
+            "rate": ({"rate": self.rate} if self.flrc
+                     else {"err": "unsupported_transport"}),
+            "freq": ({"freq": self.freq} if self.flrc
+                     else {"err": "unsupported_transport"}),
+            "sender_id": {"sender_id": self.opts.get("sender_id", 48879)},
+            "pmk": ({"err": "unsupported_transport"} if self.flrc
+                    else {"err": "write_only"}),
         }
         reply = replies.get(key, {"err": "unknown_key"})
         self._send_framed(json.dumps(reply, separators=(",", ":")).encode())
@@ -284,14 +299,37 @@ class FakeBridge:
                 self.stats_period = n
                 reply = {"ok": True, "effective": n}
         elif key == "pmk":
-            hexdigits = set("0123456789abcdefABCDEF")
-            if (isinstance(val, str) and len(val) == 32
-                    and all(c in hexdigits for c in val)):
-                reply = {"ok": True}
+            if self.flrc:  # CCMP keys are an ESP-NOW concept
+                reply = {"err": "unsupported_transport"}
             else:
-                reply = {"err": "bad_value"}
+                hexdigits = set("0123456789abcdefABCDEF")
+                if (isinstance(val, str) and len(val) == 32
+                        and all(c in hexdigits for c in val)):
+                    reply = {"ok": True}
+                else:
+                    reply = {"err": "bad_value"}
         elif key == "rate":
-            reply = {"err": "unsupported_transport"}
+            if not self.flrc:
+                reply = {"err": "unsupported_transport"}
+            else:
+                n = self._parse_num(val)
+                if n is None or n not in (260, 520, 1040):
+                    reply = {"err": "bad_value"}
+                else:
+                    self.rate = n
+                    reply = {"ok": True, "effective": n}
+        elif key == "freq":
+            if not self.flrc:
+                reply = {"err": "unsupported_transport"}
+            else:
+                n = self._parse_num(val)
+                if n is None or not 2400 <= n <= 2483:
+                    reply = {"err": "bad_value"}
+                else:
+                    self.freq = n
+                    reply = {"ok": True, "effective": n}
+        elif key == "sender_id":
+            reply = {"err": "read_only"}
         else:
             reply = {"err": "unknown_key"}
         self._send_framed(json.dumps(reply, separators=(",", ":")).encode())

@@ -343,3 +343,77 @@ def test_scan_skips_malformed_boot_channel():
         assert scan_bridges(ports=[port]) == []
     finally:
         pair.stop()
+
+
+# ---- M4: stats schema v2, rate/freq caps, tp field ----
+
+
+def test_stats_v2_keys():
+    """18-key schema: the 4 new counters flow; rssi null renders as an
+    en dash (ESP-NOW bridges report no RSSI); a real RSSI flows
+    through on an FLRC bridge."""
+    pair = FakeBridgePair()
+    ports = pair.start()
+    from flrn.commands.stats import stats
+    s = stats(ports[0])
+    assert len(s) == 18
+    assert s["o_dropped"] == 0 and s["lbt_giveup"] == 0
+    assert s["airtime_ms"] == 0
+    assert s["rssi"] == "\u2013"          # JSON null -> dash
+    pair.stop()
+
+    flrc = FakeBridgePair(flrc=True, rssi=-60)
+    ports = flrc.start()
+    s = stats(ports[0])
+    assert s["rssi"] == -60               # FLRC bridge reports RSSI
+    flrc.stop()
+
+
+def test_config_rate_freq():
+    """FLRC-caps fakes accept exact rate/freq values and reject others
+    exactly as the firmware would; boot-apply keys demand --force on a
+    single bridge; ESP-NOW caps keep rate unsupported."""
+    pair = FakeBridgePair(flrc=True)
+    ports = pair.start()
+    from flrn.commands.config import (cmd_config_get, cmd_config_set,
+                                      ConfigError)
+    from flrn.commands.scan import probe
+    bridges = [probe(ports[0]), probe(ports[1])]
+    r = cmd_config_set(bridges, "rate", 520, force=True)
+    assert r["applied"] == {ports[0]: 520, ports[1]: 520}
+    assert cmd_config_get(bridges[0], "rate") == {"rate": 520}
+    r = cmd_config_set(bridges, "freq", 2400, force=True)
+    assert r["applied"][ports[0]] == 2400
+    with pytest.raises(ConfigError) as e:
+        cmd_config_set(bridges, "rate", 700, force=True)
+    assert "bad_value" in str(e.value)
+    with pytest.raises(ConfigError):
+        cmd_config_set(bridges, "freq", 2484, force=True)
+    with pytest.raises(SystemExit):          # boot-apply key, ONE bridge
+        cmd_config_set([bridges[0]], "rate", 1040)
+    pair.stop()
+
+    espnow = FakeBridgePair()                # ESP-NOW caps
+    ports = espnow.start()
+    b2 = [probe(ports[0]), probe(ports[1])]
+    with pytest.raises(ConfigError) as e:
+        cmd_config_set(b2, "rate", 520, force=True)
+    assert "unsupported" in str(e.value)
+    espnow.stop()
+
+
+def test_scan_tp_field():
+    """The boot tp/freq/rate fields reach the Bridge identity (and the
+    ESP-NOW default when the fields are absent)."""
+    pair = FakeBridgePair(flrc=True)
+    ports = pair.start()
+    from flrn.commands.scan import probe, scan_bridges
+    b = probe(ports[0])
+    assert b.tp == "flrc" and b.freq == 2440 and b.rate == 260
+    assert scan_bridges(ports=[ports[0]])[0].tp == "flrc"
+    pair.stop()
+
+    espnow = FakeBridgePair()
+    ports = espnow.start()
+    assert probe(ports[0]).tp == "espnow"    # absent field -> default
+    espnow.stop()

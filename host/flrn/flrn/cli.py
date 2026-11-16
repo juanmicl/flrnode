@@ -40,11 +40,11 @@ def _render_scan(bridges, as_json: bool) -> None:
     if as_json:
         print(json.dumps([b.__dict__ for b in bridges]))
         return
-    print(f"{'PORT':<16} {'FW':<4} {'MODE':<8} {'CH':>3} "
+    print(f"{'PORT':<16} {'FW':<4} {'MODE':<8} {'TP':<5} {'CH':>3} "
           f"{'MAC':<13} {'PEER':<13}")
     for b in bridges:
-        print(f"{b.port:<16} {b.fw:<4} {b.mode:<8} {b.channel:>3} "
-              f"{b.mac:<13} {b.peer:<13}")
+        print(f"{b.port:<16} {b.fw:<4} {b.mode:<8} {b.tp:<5} "
+              f"{b.channel:>3} {b.mac:<13} {b.peer:<13}")
     if not bridges:
         print("no bridges found (see: flrn doctor)")
 
