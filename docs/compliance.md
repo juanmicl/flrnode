@@ -8,8 +8,11 @@ ETSI EN 300 328 / EU decision 2021/1067.
 - Max 20 dBm (100 mW) including antenna gain.
 - Firmware defaults: ESP-NOW tier TX power is pinned at 17.5 dBm in
   firmware (per transport begin); with a 2 dBi antenna EIRP =
-  19.5 dBm, within the 20 dBm envelope. FLRC tier will
-  default to 12.5 dBm (SX1280 hardware max) with a 2 dBi antenna.
+  19.5 dBm, within the 20 dBm envelope. FLRC tier (M4): RadioLib's
+  power API is integer-only and the chip ceiling is 13 dBm; the
+  firmware clamp is **12 dBm** conducted (`flr::kFlrcMaxPower`,
+  ConfigStore caps FLRC builds at 12), so 12 dBm + 2 dBi =
+  14 dBm EIRP, inside the envelope with 6 dB of margin.
 - M3 bridge firmware: `tx_power` is settable over the CTRL channel.
   ConfigStore clamps to 17 dBm conducted on BOTH the set path and the
   boot-load path (the set reply carries the effective value); the
@@ -17,7 +20,10 @@ ETSI EN 300 328 / EU decision 2021/1067.
   transmit. A stored config therefore never exceeds 17 dBm + 2 dBi =
   19 dBm EIRP, inside the envelope. The 17.5 dBm pin above remains
   the M1 ping-pong firmware default. An antenna-gain key (for
-  antennas above 2 dBi) arrives with the FLRC tier in M4.
+  antennas above 2 dBi) is deferred past M4 Part 1: Part 1 ships on
+  the documented 2 dBi basis (wiring.md states the limit and the
+  manual derating rule); the key arrives when antennas above 2 dBi
+  actually enter the bench.
 - If antenna gain > 7.5 dBi is configured, firmware must auto-reduce TX
   power and warn. Configuration surfaces must never offer settings that
   exceed EIRP.
@@ -43,10 +49,21 @@ ETSI EN 300 328 / EU decision 2021/1067.
   adaptivity is the EN 300 328 (broadband modulation equipment)
   compliance basis for the ESP-NOW tier. No separate firmware LBT module
   exists on this tier.
-- FLRC tier (SX1280, from M4): explicit LBT before every TX: channel scan
-  with RSSI threshold, random backoff 1-15 slots of 1 ms, give up after
-  8 attempts and requeue without consuming an ARQ retry
-  (protocol.md section 7.2).
+- FLRC tier (SX1280, from M4): explicit LBT before every TX: instant
+  RSSI while the chip is in RX (`getRSSI(false)`; CAD does not exist
+  in FLRC), threshold **−66 dBm**, random backoff 1-15 slots of 1 ms
+  (ESP32 RNG; RadioLib `randomByte()` returns 0 on SX128x), give up
+  after 8 attempts and requeue without consuming an ARQ retry
+  (protocol.md section 7.2). Threshold derivation (ExpressLRS LBT
+  interpolation, EN 300 328 adaptive-equipment basis): −63 dBm @
+  10 mW, −67 @ 25 mW, −70 @ 50 mW, −73 @ 100 mW; our 12 dBm ≈
+  17.8 mW EIRP basis lands between the 10 and 25 mW points → −66 dBm.
+- FLRC hardware basis (M4, owner-confirmed): bench pair is the
+  LilyGO T3S3 "SX1280 2.4G Without PA" variant — no RF switch on the
+  board, no `setRfSwitchPins` in firmware (that call belongs to the
+  PA variant only, RadioLib issue #1488). TX power stays ≤ 12 dBm
+  conducted; the variant is chosen at build time, not auto-detected
+  (TEST-CHECKLIST M4 step 0 verifies the board marking).
 
 ## Channel plan
 
