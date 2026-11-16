@@ -102,3 +102,109 @@ then `sh scripts/install.sh --from-pypi` in another clean env.
 M3 passes only with Gate 2 all-PASS (incl. the PMK reset
 discriminator) + Gate 3 installer run recorded in STATUS.md by the
 human (AGENTS hard rule: no simulated results).
+
+---
+
+# TEST-CHECKLIST: M4 FLRC bring-up (T3S3 pair, Part 1)
+
+The human runs these on the bench and pastes results into STATUS.md
+(same hard rule: no simulated results; M4 Part 1's bring-up gate
+closes only on pasted numbers). Time: ~30 min plus the walk.
+
+Hardware: 2x LILYGO T3S3 "SX1280 2.4G **Without PA**" [H594] + a
+2.4 GHz antenna on BOTH boards before any transmit (wiring.md).
+Host: `pipx install --force host/flrn` first (the 18-key stats table
+and rate/freq config are new).
+
+CDC note: the T3S3 enumerates as native USB CDC (`/dev/ttyACM*`,
+Espressif VID) — NOT a CH340 — so bare `flrn scan` will not list it
+today (deferred gap, STATUS.md). Pass explicit ports everywhere, as
+the steps below do.
+
+## Step 0: variant check (STOP if it fails)
+
+Check the silkscreen / the order reference: both boards must be
+"SX1280 2.4G **Without PA**" [H594]. If a board is the PA variant
+(or has RXEN/TXEN pins near the antenna), STOP and tell the agent —
+the firmware build, the 12 dBm ceiling and the RF-switch handling all
+differ (wiring.md variant table).
+
+## Step 1: radio sanity (one board)
+
+Plug board A only (antenna on). Flash the ponger:
+
+    cd firmware && pio run -e t3s3_ponger -t upload
+    pio device monitor          # any baud: CDC ignores it
+
+Expected boot line:
+
+    {"t":"boot","fw":"m1","tp":"flrc"}
+
+and NO `{"t":"error","init":"flrc",...}` line. An error line names
+the failing RadioLib stage (`"stage":"beginFLRC"`, `"setSyncWord"`,
+...) — paste it verbatim into STATUS.md; the bridge stays in the
+error loop answering nothing.
+
+## Step 2: FLRC ping-pong @ 260 kbps (M1-style acceptance)
+
+Plug board B (antenna on); flash the pinger (B only):
+
+    pio run -e t3s3_pinger -t upload
+
+Keep both connected; monitor the pinger's port. Defaults on air:
+2440 MHz, 260 kbps, CR 3/4, 12 dBm. The M1 amended criteria apply:
+0 send failures, 100% forward delivery, >= 99% round-trip unique.
+(The M1 apps discard RSSI — it is observed in step 3 through
+`flrn stats`.) Paste the pinger's final stats line (tx, rx, loss,
+rtt p50/p95, send_fail, ring_overflow) into STATUS.md.
+
+## Step 3: bridge pair over FLRC
+
+Flash BOTH boards with the bridge (one at a time):
+
+    pio run -e t3s3_bridge -t upload
+
+Per board, expected boot line:
+
+    {"t":"boot","fw":"m3","mode":"bridge","tp":"flrc","freq":2440,
+     "rate":260,"sid":<n>,"warn":"flrc"}
+
+First boot after the M3-era image shows `"cfg":"v1_migrated"` exactly
+once (then never again). `"warn":"sync word repaired"` is unexpected
+(the default passes the §16.4 trap clean) — paste it if it appears.
+
+Then, with rnsd stopped (M3 gate 2 rules):
+
+    flrn stats /dev/ttyACM0        # 18-key table: o_dropped,
+                                   # lbt_giveup, airtime_ms, rssi
+    flrn test /dev/ttyACM0 /dev/ttyACM1     # PASS over FLRC
+
+Rate move + restore (boot-apply keys; CDC DTR reset may not reboot
+the board — if no fresh boot line follows a set, power-cycle that
+board manually):
+
+    flrn config set rate 520 --port /dev/ttyACM0 --force
+    flrn config set rate 520 --port /dev/ttyACM1 --force
+    # both boot lines must now show "rate":520; then:
+    flrn test /dev/ttyACM0 /dev/ttyACM1     # PASS @520
+    flrn config set rate 260 --port /dev/ttyACM0 --force
+    flrn config set rate 260 --port /dev/ttyACM1 --force
+
+Paste: both boot lines, the 18-key stats table, both flrn test
+verdicts, and `lbt_giveup` after a busy-room run (any nonzero value
+is FINE — it means LBT saw a busy channel and protected the frame).
+
+## Step 4: 10 m + 50 m walk sanity (before the full matrix)
+
+Bridge pair, line of sight: walk one board to ~10 m, then ~50 m.
+Record `rssi` from `flrn stats` and one `flrn test -n 50` verdict at
+each distance. Expectation: RSSI decreases monotonically-ish, no loss
+cliff (a working link at 50 m @ 260 kbps is enough to green-light the
+Part 3 matrix; anomalies shape Part 2 instead).
+
+## Verdict rule (M4 Part 1)
+
+M4 Part 1 bring-up passes with steps 0-2 PASS minimum (the owner tags
+v0.5.0 there); steps 3-4 recorded. Part 2 (fast-path) and Part 3
+(benchmark matrix) are planned only after these numbers exist in
+STATUS.md.

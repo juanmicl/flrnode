@@ -184,3 +184,33 @@ hardware):
   image v2 + wiring.md/compliance/protocol §7.2 amendments + M4
   checklist; Parts 2-3 framed only). Awaiting owner spec review, then
   writing-plans.
+- 2026-11-16 (M4 Part 1 build): FLRC transport implemented inline from
+  the 11-task plan (executing-plans, native execution, master direct
+  per owner; spec TX-path amendment: 8-frame TX FIFO replaces the
+  single-pending_ model — sendFragment_ ignores send() refusal by
+  design and RadioLib has no driver queue). Commits 0bc686d..HEAD:
+  flrc_policy (LBT -66 dBm/8 attempts, §16.4 sync validation, rate map
+  1040→1000, own ToA math) + compliance.md FLRC section; ARQ parametric
+  MTU (123 for FLRC, P-16 saturation pin); RadioLib 8.0.0 stub +
+  native_flrc env (in CI); FlrcTransport (init order with first-failure
+  stage, TX FIFO + LBT pump one-radio-op-per-tick, RX DIO1 ISR with
+  CRC gating + finishTransmit→startReceive re-arm — clearIrqStatus is
+  protected in 8.0.0, caught by the first real t3s3 build); config
+  image v2 29 B (rate u16/freq/sender_id + v1 migration — plan slip:
+  rate does not fit u8, spec amended in place); CTRL runtime caps +
+  18-key stats schema (oDropped_ owner-approved into the wave); t3s3
+  envs + main wiring (USB CDC, sender_id generated once, efuse
+  node_id, radio-fail → CTRL-only loop, no SOS halt); flrn wave
+  (18-key table, rate/freq config with pair-desync gate, tp/freq/rate
+  boot fields, FakeBridge caps mirror); wiring.md NEW; protocol.md
+  §7.2 rewritten (sync 14 24 C5 A9 + trap rule, LBT constants) + §8
+  (rate/freq/sender_id semantics, 18 keys, read_only) + P-16 wording;
+  AGENTS.md transport line caught up to transport.h. Counts: native
+  111/111 in 12 suites, native_flrc 20/20 in 4 suites, embedded 11/11
+  envs green (RadioLib 8.0.0 pinned — the repo's first lib_deps),
+  pytest 62/62. M4 bring-up checklist in TEST-CHECKLIST.md. Deferred
+  (owner-visible): antenna-gain config key (documented 2 dBi basis +
+  manual derating rule in wiring.md), CDC port enumeration in flrn
+  scan/doctor (CH340-only today — pass --port), ESP8266 UART ring soak
+  (unchanged). STOP: the human runs TEST-CHECKLIST M4 steps 0-4 and
+  pastes results here; v0.5.0 tags at step 2 PASS minimum (owner call).
