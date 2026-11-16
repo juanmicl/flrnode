@@ -22,6 +22,11 @@ class ArqSession {
   // Context: setup. Blocking: never. seedSeq: test seam (P-11 wrap).
   void begin(Transport* t, uint32_t nowMs);
   void begin(Transport* t, uint32_t nowMs, uint16_t seedSeq);
+  // Set the per-fragment payload budget. Default 246 = the ESP-NOW frame
+  // (250 B) minus the 4 B L2 header; FLRC builds pass 123 (127 - 4).
+  // Call BEFORE begin(). Context: setup. Blocking: never. Failure: none —
+  // values outside [4, kMtuMaxPayload] snap to the nearest bound.
+  void setMtuPayload(size_t m);
   // Queue one L3 frame (<= 512 B). Oversize: false + txTooBig++.
   // Window full: parks in the 4-frame backlog (drained in tick).
   // Backlog full: false + txWindowOverflow++ (never silent).
@@ -48,7 +53,9 @@ class ArqSession {
   static constexpr uint32_t kRetryBaseMs = 60;
   static constexpr uint32_t kRetryCapMs = 500;
   static constexpr uint8_t kMaxRetries = 5;
-  static constexpr size_t kMtuPayload = 246;    // ESP-NOW budget (M2)
+  // Wire-buffer bound for one fragment PDU (ESP-NOW budget, the largest
+  // transport frame); the LIVE budget is mtuPayload_ below.
+  static constexpr size_t kMtuMaxPayload = 246;
 
   struct TxFrame {
     uint16_t seq = 0;        // 0 = free
@@ -80,6 +87,7 @@ class ArqSession {
   static void reasmDeliver_(void* ctx, const uint8_t* d, size_t n);
 
   Transport* t_ = nullptr;
+  size_t mtuPayload_ = 246;  // per-fragment budget (setMtuPayload)
   TxFrame win_[kWindow];
   uint8_t backlog_[kBacklog][L3_MAX];
   uint16_t backlogLen_[kBacklog] = {0};

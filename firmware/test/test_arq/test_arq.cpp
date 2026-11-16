@@ -227,10 +227,12 @@ struct TwoNode {
   flr::ArqSession sa, sb;
   std::vector<std::vector<uint8_t>> delivered;
   std::vector<std::vector<uint8_t>> saRx;  // PDUs sa received (ACKs/NAKs)
+  std::vector<std::vector<uint8_t>> sbRx;  // PDUs sb received (DATA frags)
   uint32_t curT = 0;
 
-  void init(uint16_t seedA = 0) {
+  void init(uint16_t seedA = 0, size_t mtuA = 0) {
     ta.wire(&tb); tb.wire(&ta);
+    if (mtuA) sa.setMtuPayload(mtuA);  // before begin() (M4: FLRC 123)
     if (seedA) sa.begin(&ta, 0, seedA); else sa.begin(&ta, 0);
     sb.begin(&tb, 0);
     sb.onDelivered([](void* c, const uint8_t* d, size_t n) {
@@ -243,6 +245,7 @@ struct TwoNode {
     }, this);
     tb.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
       auto* N = static_cast<TwoNode*>(c);
+      N->sbRx.emplace_back(d, d + n);
       N->sb.onPdu(d, n, N->curT);
     }, this);
   }
@@ -628,6 +631,88 @@ static void test_ack_on_tick_gc_advance() {
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().rxDelivered);
 }
 
+// ---- M4: parametrized fragment MTU (spec decision 8) ----
+
+// Non-retry DATA-FRAG wire PDUs for `seq` seen by the receiver, plus the
+// largest wire PDU length (the MTU evidence).
+static size_t dataFragsSeen(const std::vector<std::vector<uint8_t>>& rx,
+                            uint16_t seq, size_t* maxLen) {
+  size_t hits = 0;
+  *maxLen = 0;
+  for (auto& p : rx) {
+    flr::L2Pdu h; const uint8_t* pl; size_t pn;
+    if (flr::l2Decode(p.data(), p.size(), &h, &pl, &pn) &&
+        h.ftype == flr::L2_DATA_FRAG && h.seq == seq &&
+        (h.flags & flr::L2_FLAG_RETRY) == 0) {
+      ++hits;
+      if (p.size() > *maxLen) *maxLen = p.size();
+    }
+  }
+  return hits;
+}
+
+static void mtu_123_five_frags() {
+  TwoNode n;
+  n.init(0, 123);
+  static uint8_t f[flr::L3_MAX];
+  for (size_t i = 0; i < flr::L3_MAX; ++i) f[i] = (uint8_t)(i * 3 + 1);
+  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // 512 B @ 123 -> 5 frags
+  n.run(0, 200);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), flr::L3_MAX);
+  size_t maxLen = 0;
+  TEST_ASSERT_EQUAL_UINT32(5,
+      (uint32_t)dataFragsSeen(n.sbRx, 1, &maxLen));
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)maxLen);  // wire cap
+}
+
+static void mtu_default_unchanged() {
+  TwoNode n;
+  n.init();
+  static uint8_t f[flr::L3_MAX];
+  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // default 246 -> 3 frags
+  n.run(0, 200);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  size_t maxLen = 0;
+  TEST_ASSERT_EQUAL_UINT32(3,
+      (uint32_t)dataFragsSeen(n.sbRx, 1, &maxLen));
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(250, (uint32_t)maxLen);
+}
+
+// Transport whose send() always refuses — the FIFO-saturation analogue:
+// sendFragment_ ignores the return BY DESIGN (arq_session.cpp:65; spec
+// decision 7) and the section-5 ladder owns recovery.
+struct RefusingTransport : MockTransport {
+  uint32_t refusals = 0;
+  bool send(const uint8_t* /*d*/, size_t /*n*/) override {
+    ++refusals;
+    return false;
+  }
+};
+
+static void tx_send_refused_ladder_recovers() {
+  RefusingTransport a; MockTransport b; RadioCapture cap; flr::ArqSession s;
+  a.wire(&b); b.wire(&a);
+  b.onFrame(radioCb, &cap);
+  s.begin(&a, 0);
+  uint8_t f[4] = {7, 7, 7, 7};
+  TEST_ASSERT_TRUE(s.tx(f, 4, 0));            // accepted despite refusal
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().txFrames);
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().txFrags);  // counted as sent (design)
+  uint32_t t = 60;                             // ladder 60,120,240,480,500
+  uint32_t step = 60;
+  for (int r = 0; r < 5; ++r) {
+    t += step;
+    step = (step * 2 > 500) ? 500 : step * 2;
+    s.tick(t);
+    b.pump();
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)(r + 1), s.stats().txRetries);
+  }
+  s.tick(t + 1000);                            // retries exhausted: DROPPED
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().txDropped);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(6, a.refusals);  // 1 + 5 ladder sends
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_tx_single_frame_on_air);
@@ -653,5 +738,8 @@ int main() {
   RUN_TEST(test_tx_parks_beyond_ack_window);
   RUN_TEST(test_ack_on_out_of_order_completion);
   RUN_TEST(test_ack_on_tick_gc_advance);
+  RUN_TEST(mtu_123_five_frags);
+  RUN_TEST(mtu_default_unchanged);
+  RUN_TEST(tx_send_refused_ladder_recovers);
   return UNITY_END();
 }

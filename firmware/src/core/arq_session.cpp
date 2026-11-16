@@ -50,6 +50,12 @@ bool ArqSession::seqWouldOverflow_() const {
   return (int16_t)(uint16_t)(nxt - top) > 0;
 }
 
+void ArqSession::setMtuPayload(size_t m) {
+  if (m < 4) m = 4;  // L2 header alone
+  if (m > kMtuMaxPayload) m = kMtuMaxPayload;
+  mtuPayload_ = m;
+}
+
 void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
                                uint32_t nowMs) {
   L2Pdu h{};
@@ -58,9 +64,9 @@ void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
   h.seq = f.seq;
   h.fragIdx = idx;
   h.fragCnt = f.cnt;
-  uint8_t wire[4 + kMtuPayload];
-  const size_t off = (size_t)idx * kMtuPayload;
-  const size_t n = (off + kMtuPayload > f.len) ? (f.len - off) : kMtuPayload;
+  uint8_t wire[4 + kMtuMaxPayload];
+  const size_t off = (size_t)idx * mtuPayload_;
+  const size_t n = (off + mtuPayload_ > f.len) ? (f.len - off) : mtuPayload_;
   const size_t wlen = l2Encode(h, f.frame + off, n, wire, sizeof(wire));
   if (wlen) t_->send(wire, wlen);
   f.lastSendMs[idx] = nowMs;
@@ -106,7 +112,7 @@ bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
   f->seq = allocSeq_();
   f->cnt = fragSplit(f->frame, len,
                      [](void*, uint8_t, uint8_t, const uint8_t*, size_t) {},
-                     nullptr, kMtuPayload);
+                     nullptr, mtuPayload_);
   f->covered = 0;
   memset(f->retries, 0, sizeof(f->retries));
   f->allocOrder = ++allocCounter_;
