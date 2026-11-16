@@ -7,6 +7,10 @@
 #include "bridge_app.h"
 #include "core/config_store.h"
 #include "led.h"
+#if defined(FLR_TRANSPORT_FLRC)
+#include <esp_system.h>  // esp_random(): sender_id generation
+#include "transport/flrc_transport.h"
+#else
 #include "transport/espnow_transport.h"
 
 #ifdef ESP8266
@@ -14,21 +18,30 @@
 #elif defined(ESP32)
 #include <WiFi.h>
 #endif
+#endif
 
 static void serialBytesSink(void* /*ctx*/, const uint8_t* d, size_t n) {
   Serial.write(d, n);  // <= 256 B per tick; ~2.8 ms at 921600, in budget
 }
 
+#ifdef FLR_TRANSPORT_FLRC
+static flr::FlrcTransport transport;
+// FLRC fragment budget: 127 B radio frame - 4 B L2 header (§4).
+static flr::BridgeApp s_bridge(transport, nullptr, serialBytesSink,
+                               flr::kFlrcMtuPayload);
+#else
 static flr::EspNowTransport transport;
 static flr::BridgeApp s_bridge(transport, nullptr, serialBytesSink);
+#endif
 
 static flr::ConfigStore cfgStore;
 static flr::Config cfg;
 static constexpr size_t kEepromAddr = 0;
 
 // Persist callback (registered via onConfigPersist): serialise the live
-// config and write it to EEPROM. Context: loop (CTRL set path).
-// Blocking: EEPROM commit ~ms. Failure: none (best-effort write).
+// config and write it to EEPROM. Context: loop (CTRL set path) or setup
+// (sender_id generation / v1 migration). Blocking: EEPROM commit ~ms.
+// Failure: none (best-effort write).
 static void persistConfig(const flr::Config& c, void*) {
   uint8_t img[flr::ConfigStore::kImage];
   cfgStore.save(c, img);
@@ -36,22 +49,94 @@ static void persistConfig(const flr::Config& c, void*) {
   EEPROM.commit();
 }
 
+#ifndef FLR_TRANSPORT_FLRC
 static void macHex(const uint8_t mac[6], char* out /*>=13*/) {
   snprintf(out, 13, "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2],
            mac[3], mac[4], mac[5]);
 }
+#endif
 
 void setup() {
-  Serial.begin(921600);  // AGENTS.md SerialInterface rule
+  Serial.begin(921600);  // AGENTS.md SerialInterface rule (CDC nominal)
   ledInit();
-  // Load + clamp the stored config BEFORE esp_now_init so the applied
-  // channel/power are the persisted ones from the very first transmit.
+#if defined(FLR_TRANSPORT_FLRC)
+  // FLRC EIRP ceiling BEFORE load: a stored v1 tx_power of 17 (a legal
+  // ESP-NOW value) clamps to 12 on this tier (compliance.md).
+  cfgStore.setMaxPower(flr::kFlrcMaxPower);
+#endif
+  // Load + clamp the stored config BEFORE the radio starts so the
+  // applied channel/frequency/rate/power are the persisted ones from
+  // the very first transmit.
   EEPROM.begin(flr::ConfigStore::kImage);
   uint8_t img[flr::ConfigStore::kImage];
   EEPROM.get(kEepromAddr, img);
+#if defined(FLR_TRANSPORT_FLRC)
+  bool migratedV1 = false;
+  const bool stored = cfgStore.load(img, sizeof(img), &cfg, &migratedV1);
+  // Identity: generated once (first boot or v1 migration), persisted;
+  // the persist also re-saves a migrated v1 image as v2.
+  if (cfg.senderId == 0) {
+    cfg.senderId = (uint16_t)esp_random();
+    persistConfig(cfg, nullptr);
+  }
+#else
   const bool stored = cfgStore.load(img, sizeof(img), &cfg);
+#endif
   s_bridge.setConfig(cfg);
   s_bridge.onConfigPersist(persistConfig, nullptr);
+#if defined(FLR_TRANSPORT_FLRC)
+  // CCMP keys are an ESP-NOW concept; rate/freq are FLRC-only keys.
+  s_bridge.setCaps(true, true, false);
+  s_bridge.setMaxPower(flr::kFlrcMaxPower);
+  transport.setFrequency(cfg.freq);   // begin() applies all three
+  transport.setRate(cfg.rate);
+  transport.setTxPower((int8_t)cfg.txPower);
+  if (!transport.begin()) {
+    // Spec decision 3: NO SOS halt — the bridge must answer flrn for
+    // diagnostics with the radio down.
+    char err[96];
+    snprintf(err, sizeof(err),
+             "{\"t\":\"error\",\"init\":\"flrc\",\"stage\":\"%s\","
+             "\"code\":%d}",
+             transport.lastInitStage(), (int)transport.lastInitErr());
+    Serial.println(err);
+    while (true) {  // CTRL-only loop: serial + tick, radio dead
+      const uint32_t now = millis();
+      while (Serial.available())
+        s_bridge.onSerialByte((uint8_t)Serial.read(), now);
+      s_bridge.tick(now);
+      ledSosStep();  // visible error; CTRL stays alive
+      yield();
+    }
+  }
+  // Node identity from the efuse MAC — no WiFi stack on this tier.
+  const uint64_t efuseMac = ESP.getEfuseMac();
+  const uint8_t ownMac[6] = {(uint8_t)(efuseMac >> 40),
+                             (uint8_t)(efuseMac >> 32),
+                             (uint8_t)(efuseMac >> 24),
+                             (uint8_t)(efuseMac >> 16),
+                             (uint8_t)(efuseMac >> 8),
+                             (uint8_t)efuseMac};
+  s_bridge.setNodeId(ownMac);
+  const char* flrcWarn =
+      transport.syncRepaired() ? "sync word repaired" : "flrc";
+  const char* cfgNote = "";
+  char cfgNoteBuf[24];
+  if (!stored) {
+    cfgNote = ",\"cfg\":\"default\"";
+  } else if (migratedV1) {
+    strcpy(cfgNoteBuf, ",\"cfg\":\"v1_migrated\"");
+    cfgNote = cfgNoteBuf;
+  }
+  char boot[192];
+  snprintf(boot, sizeof(boot),
+           "{\"t\":\"boot\",\"fw\":\"m3\",\"mode\":\"bridge\","
+           "\"tp\":\"flrc\",\"freq\":%u,\"rate\":%u,\"sid\":%u,"
+           "\"warn\":\"%s\"%s}",
+           (unsigned)cfg.freq, (unsigned)cfg.rate, (unsigned)cfg.senderId,
+           flrcWarn, cfgNote);
+  Serial.println(boot);
+#else
   // Configured PMK (flrn config set pmk): hand it to the transport so
   // begin() applies it to the radio; all-zero means "no configured key"
   // and begin() keeps the compiled dev-key fallback (dev_keys.h).
@@ -91,6 +176,7 @@ void setup() {
     Serial.println(F("{\"t\":\"idle\",\"reason\":\"no peer mac\"}"));
     while (true) { delay(1000); yield(); }  // halted provisioning idle
   }
+#endif
   s_bridge.begin(millis());
 }
 
@@ -107,6 +193,10 @@ void loop() {
 #include "led.h"
 #include "ping_app.h"
 #include "pong_app.h"
+#if defined(FLR_TRANSPORT_FLRC)
+#include "transport/flrc_transport.h"
+static flr::FlrcTransport transport;
+#else
 #include "transport/espnow_transport.h"
 
 #ifdef ESP8266
@@ -115,13 +205,15 @@ void loop() {
 #include <WiFi.h>
 #endif
 
+static flr::EspNowTransport transport;
+#endif
+
 #ifndef FLR_CHANNEL
 #define FLR_CHANNEL 1
 #endif
 
 static void serialSink(void* /*ctx*/, const char* line) { Serial.println(line); }
 
-static flr::EspNowTransport transport;
 static flr::PingApp s_ping(transport, nullptr, serialSink);
 static flr::PongApp s_pong(transport, nullptr, serialSink);
 
@@ -131,14 +223,24 @@ static void pingFrameCb(void* ctx, const uint8_t* d, size_t n, int16_t r) {
 static void pongFrameCb(void* ctx, const uint8_t* d, size_t n, int16_t r) {
   static_cast<flr::PongApp*>(ctx)->onFrame(d, n, r);
 }
+#ifndef FLR_TRANSPORT_FLRC
 static void macHex(const uint8_t mac[6], char* out /*>=13*/) {
   snprintf(out, 13, "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2],
            mac[3], mac[4], mac[5]);
 }
+#endif
 
 void setup() {
   Serial.begin(115200);
   ledInit();
+#if defined(FLR_TRANSPORT_FLRC)
+  // FLRC: the sync word is the peer filter — no MAC provisioning step.
+  if (!transport.begin()) {
+    Serial.println(F("{\"t\":\"error\",\"init\":\"flrc\"}"));
+    while (true) ledSosStep();  // halted error loop; delay() allowed here
+  }
+  Serial.println(F("{\"t\":\"boot\",\"fw\":\"m1\",\"tp\":\"flrc\"}"));
+#else
   if (!transport.begin()) {
     Serial.println(F("{\"t\":\"error\",\"init\":\"esp_now\"}"));
     while (true) ledSosStep();  // halted error loop; delay() allowed here
@@ -169,6 +271,7 @@ void setup() {
     Serial.println(F("{\"t\":\"idle\",\"reason\":\"no peer mac\"}"));
     while (true) { delay(1000); yield(); }  // halted provisioning idle
   }
+#endif
 
 #if defined(FLR_ROLE_PINGER)
   transport.onFrame(pingFrameCb, &s_ping);

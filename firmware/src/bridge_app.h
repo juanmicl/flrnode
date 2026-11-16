@@ -22,8 +22,11 @@ using ByteSink = void (*)(void*, const uint8_t*, size_t);
 // never originates unsolicited wire frames (decision 1).
 class BridgeApp {
  public:
-  // Context: setup. Blocking: never.
-  BridgeApp(Transport& t, void* sinkCtx, ByteSink sink);
+  // Context: setup. Blocking: never. mtuPayload: per-fragment budget
+  // forwarded to the ARQ session before begin (246 = the ESP-NOW
+  // default; FLRC builds pass flr::kFlrcMtuPayload = 123).
+  BridgeApp(Transport& t, void* sinkCtx, ByteSink sink,
+            size_t mtuPayload = 246);
   // Context: setup. Registers the radio callback, starts the session.
   void begin(uint32_t nowMs);
   // Context: main-loop serial poll. Blocking: never.
@@ -87,6 +90,7 @@ class BridgeApp {
     bool pmk = true;    // pmk key supported (ESP-NOW CCMP)
   } caps_;
   uint8_t maxPower_ = ConfigStore::kMaxPower;
+  size_t mtuPayload_ = 246;  // ARQ fragment budget (ctor)
 };
 
 }  // namespace flr

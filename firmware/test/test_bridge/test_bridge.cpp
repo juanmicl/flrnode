@@ -478,6 +478,43 @@ static void test_tx_power_clamped_to_caps() {
   TEST_ASSERT_EQUAL_UINT8(12, p.a.app.config().txPower);
 }
 
+// ---- M4 Task 8: bridge ARQ MTU via the ctor (FLRC 123) ----
+
+static void test_bridge_mtu_ctor_123() {
+  MockTransport ta, tb;  // global namespace (see mock_transport.h)
+  ByteCap outA;
+  flr::BridgeApp app(ta, &outA, byteSink, 123);  // FLRC fragment budget
+  app.begin(0);
+  ta.wire(&tb);
+  tb.wire(&ta);
+  // Capture what crosses the radio (B's receive side).
+  std::vector<std::vector<uint8_t>> wire;
+  tb.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
+    static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d,
+                                                                     d + n);
+  }, &wire);
+  static uint8_t f[512];
+  for (int i = 0; i < 512; ++i) f[i] = (uint8_t)(i * 7);
+  std::vector<uint8_t> h(1040);
+  const size_t w = flr::hdlcFrame(f, 512, h.data(), h.size());
+  for (size_t i = 0; i < w; ++i) app.onSerialByte(h[i], 0);
+  tb.pump();  // drain B's ring into the capture (no ticks: no retries)
+  size_t frags = 0, maxLen = 0;
+  for (auto& p : wire) {
+    flr::L2Pdu hd;
+    const uint8_t* pl;
+    size_t pn;
+    if (flr::l2Decode(p.data(), p.size(), &hd, &pl, &pn) &&
+        hd.ftype == flr::L2_DATA_FRAG &&
+        (hd.flags & flr::L2_FLAG_RETRY) == 0) {
+      ++frags;
+      if (p.size() > maxLen) maxLen = p.size();
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)frags);  // 512 B @ 123 -> 5
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)maxLen);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_data_crosses_end_to_end);
@@ -507,5 +544,6 @@ int main() {
   RUN_TEST(test_pmk_unsupported_flrc);
   RUN_TEST(test_sender_id_get_read_only);
   RUN_TEST(test_tx_power_clamped_to_caps);
+  RUN_TEST(test_bridge_mtu_ctor_123);
   return UNITY_END();
 }

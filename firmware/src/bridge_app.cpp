@@ -6,11 +6,13 @@
 
 namespace flr {
 
-BridgeApp::BridgeApp(Transport& t, void* sinkCtx, ByteSink sink)
-    : t_(t), sinkCtx_(sinkCtx), sink_(sink) {}
+BridgeApp::BridgeApp(Transport& t, void* sinkCtx, ByteSink sink,
+                     size_t mtuPayload)
+    : t_(t), sinkCtx_(sinkCtx), sink_(sink), mtuPayload_(mtuPayload) {}
 
 void BridgeApp::begin(uint32_t nowMs) {
   nowMs_ = nowMs;
+  arq_.setMtuPayload(mtuPayload_);  // before begin: FLRC passes 123
   arq_.begin(&t_, nowMs);
   arq_.onDelivered(&BridgeApp::onDelivered_, this);
   def_.begin(&BridgeApp::onSerialFrame_, this);
