@@ -47,9 +47,18 @@ static void flrc_tx_burst_order() {
     t.pump();  // pop head + LBT Go + startTransmit (one radio op/tick)
     TEST_ASSERT_EQUAL_UINT32(8, radiolib_stub::txLen);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)i, radiolib_stub::txBuf[0]);
+    const unsigned before = radiolib_stub::callCount;
     radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
-    radiolib_stub::fireDio1();  // ISR latches txDone_
-    t.pump();                   // finishTransmit + startReceive + consume
+    radiolib_stub::fireDio1();  // ISR: finish + re-arm + latch NOW —
+    // DIO1 is level-asserted until cleared; deferring the clear to
+    // pump() re-fires the ISR (SPI reads) against pump's own SPI calls.
+    TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+    TEST_ASSERT_EQUAL_STRING(
+        "finish_transmit", radiolib_stub::log[radiolib_stub::callCount - 2]);
+    TEST_ASSERT_EQUAL_STRING(
+        "start_receive", radiolib_stub::log[radiolib_stub::callCount - 1]);
+    t.pump();  // bookkeeping only: NO new radio calls
+    TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
   }
   TEST_ASSERT_EQUAL_UINT32(5, logCountOf("start_transmit"));
   TEST_ASSERT_EQUAL_UINT32(5, logCountOf("finish_transmit"));

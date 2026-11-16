@@ -114,9 +114,8 @@ void FlrcTransport::pump() {
     if (txDone_.load(std::memory_order_relaxed)) {
       txDone_.store(false, std::memory_order_relaxed);
       txInFlight_ = false;
-      radio_.finishTransmit();
-      radio_.startReceive();  // back to continuous RX (readData forces
-                              // standby, but re-arm lives in Task 5 too)
+      // The ISR already finished the TX and re-armed RX (level-asserted
+      // DIO1 discipline); this branch is bookkeeping only.
       // Airtime accounting: RadioLib getTimeOnAir() is LoRa-only, so
       // our own §7.3.2 math is the authority (CR is pinned to 3/4).
       stats_.airtimeMs +=
@@ -193,11 +192,18 @@ void FLR_IRAM FlrcTransport::dio1Isr_() {
 }
 
 void FlrcTransport::rxIsrBody_() {
-  // Minimal ISR work: read flags, latch TX, land one RX packet in the
-  // SPSC ring, re-arm. SPI reads at packet rate (ELRS pattern).
+  // Minimal ISR work: read flags, land one RX packet in the SPSC ring,
+  // finish/clear TX, re-arm. SPI reads at packet rate (ELRS pattern).
   const uint16_t flags = radio_.getIrqStatus();
-  if (flags & RADIOLIB_SX128X_IRQ_TX_DONE)
+  if (flags & RADIOLIB_SX128X_IRQ_TX_DONE) {
+    // Clear the level-asserted DIO1 NOW — in-ISR finish + re-arm, the
+    // same pattern as the RX branch below. Deferring the clear to
+    // pump() would re-fire this ISR (each hit an SPI read) while pump
+    // makes its own SPI calls: non-reentrant wedge risk.
+    radio_.finishTransmit();
+    radio_.startReceive();
     txDone_.store(true, std::memory_order_relaxed);
+  }
   if (!(flags & RADIOLIB_SX128X_IRQ_RX_DONE)) return;
   // Requiring HEADER_VALID also covers HEADER_ERROR (mutually
   // exclusive on the chip: no valid header drops right here).
@@ -205,22 +211,25 @@ void FlrcTransport::rxIsrBody_() {
   const bool crcBad = (flags & RADIOLIB_SX128X_IRQ_CRC_ERROR) != 0;
   if (!headerOk || crcBad) {
     // Corrupted/unsynced frame: drop with no counter (LQ is the packet
-    // success rate); clear and re-arm — readData forces standby on the
-    // real chip, so RX must restart either way.
-    radio_.clearIrqStatus();
+    // success rate); clear flags via the public path and re-arm.
+    radio_.finishTransmit();
     radio_.startReceive();
     return;
   }
-  size_t off = 0;
-  const size_t len = radio_.getPacketLength(true, &off);
+  size_t off = 0;  // real API exposes no offset variant (kept for
+  (void)off;       // documentation parity with the GFSK/BLE codecs)
+  const size_t len = radio_.getPacketLength(true);
   uint8_t buf[kFlrcMtu];
-  if (len > 0 && len <= kFlrcMtu && off == 0) {
+  if (len > 0 && len <= kFlrcMtu) {
     radio_.readData(buf, len);
     ring_.push(buf, (uint16_t)len,
                (int16_t)radio_.getRSSI(true));  // packet RSSI (rssiSync)
-  }  // len 0 / > 127 / nonzero offset: impossible via the variable-
-     // length header; guarded anyway so the ring stays clean.
-  radio_.clearIrqStatus();
+  }  // len 0 / > 127: impossible via the variable-length header; guarded
+     // anyway so the ring stays clean.
+  // clearIrqStatus() is protected in RadioLib 8.0.0: the public way to
+  // clear flags (and the standby readData left us in) is finishTransmit
+  // -> startReceive (both public; ELRS-equivalent re-arm path).
+  radio_.finishTransmit();
   radio_.startReceive();  // re-arm continuous RX
 }
 
