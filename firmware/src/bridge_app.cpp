@@ -61,21 +61,33 @@ void BridgeApp::handleCtrl_(const uint8_t* payload, size_t n) {
   // strict section-8 example format, no whitespace tolerance
   if (strstr(buf, "\"cmd\":\"stats\"") != nullptr) {
     const ArqStats& s = arq_.stats();
-    char line[512];  // pinned 14-key stats schema; ~28 B worst-case head-
-                     // room at 384 was too tight — 512, same format
+    const TransportStats& ts = t_.stats();
+    char rssi[16];
+    if (ts.lastRssi == RSSI_NULL) {
+      strcpy(rssi, "null");  // platform exposes no RSSI (ESP8266)
+    } else {
+      snprintf(rssi, sizeof(rssi), "%d", ts.lastRssi);
+    }
+    char line[512];  // pinned 18-key stats schema (M4 v2); ~40 B worst-
+                     // case head-room remains at the longest locale-free
+                     // rendering of all counters
     snprintf(line, sizeof(line),
         "{\"stats\":{\"tx_frames\":%lu,\"tx_frags\":%lu,\"tx_retries\":%lu,"
         "\"tx_dropped\":%lu,\"tx_too_big\":%lu,\"tx_window_overflow\":%lu,"
         "\"meta_conflict\":%lu,\"rx_frags\":%lu,\"rx_delivered\":%lu,"
         "\"rx_dups\":%lu,\"rx_stale\":%lu,\"rx_window_overflow\":%lu,"
-        "\"nak_sent\":%lu,\"ack_sent\":%lu}}",
+        "\"nak_sent\":%lu,\"ack_sent\":%lu,"
+        "\"o_dropped\":%lu,\"lbt_giveup\":%lu,\"airtime_ms\":%lu,"
+        "\"rssi\":%s}}",
         (unsigned long)s.txFrames, (unsigned long)s.txFrags,
         (unsigned long)s.txRetries, (unsigned long)s.txDropped,
         (unsigned long)s.txTooBig, (unsigned long)s.txWindowOverflow,
         (unsigned long)s.metaConflict, (unsigned long)s.rxFrags,
         (unsigned long)s.rxDelivered, (unsigned long)s.rxDups,
         (unsigned long)s.rxStale, (unsigned long)s.rxWindowOverflow,
-        (unsigned long)s.nakSent, (unsigned long)s.ackSent);
+        (unsigned long)s.nakSent, (unsigned long)s.ackSent,
+        (unsigned long)oDropped_, (unsigned long)ts.lbtGiveup,
+        (unsigned long)ts.airtimeMs, rssi);
     emitFrame_((const uint8_t*)line, strlen(line));
     return;
   }
@@ -127,7 +139,8 @@ void BridgeApp::handleGetSet_(const char* buf) {
   const bool isSet = strstr(buf, "\"cmd\":\"set\"") != nullptr;
   if (!isSet) {
     // GET: channel/tx_power/stats_period report their live value; pmk is
-    // write-only; rate is transport-bound (unsupported on ESP-NOW).
+    // write-only (ESP-NOW only); rate/freq are FLRC-only (caps);
+    // sender_id is a read-only auto-generated identity.
     if (strcmp(key, "channel") == 0) {
       char r[24];
       snprintf(r, sizeof(r), "{\"channel\":%u}", (unsigned)cfg_.channel);
@@ -141,14 +154,33 @@ void BridgeApp::handleGetSet_(const char* buf) {
       snprintf(r, sizeof(r), "{\"stats_period\":%u}", (unsigned)cfg_.statsPeriod);
       replyRaw_(r);
     } else if (strcmp(key, "pmk") == 0) {
-      replyRaw_("{\"err\":\"write_only\"}");
+      if (!caps_.pmk) replyRaw_("{\"err\":\"unsupported_transport\"}");
+      else replyRaw_("{\"err\":\"write_only\"}");
     } else if (strcmp(key, "rate") == 0) {
-      replyRaw_("{\"err\":\"unsupported_transport\"}");
+      if (!caps_.rate) {
+        replyRaw_("{\"err\":\"unsupported_transport\"}");
+      } else {
+        char r[24];
+        snprintf(r, sizeof(r), "{\"rate\":%u}", (unsigned)cfg_.rate);
+        replyRaw_(r);
+      }
+    } else if (strcmp(key, "freq") == 0) {
+      if (!caps_.freq) {
+        replyRaw_("{\"err\":\"unsupported_transport\"}");
+      } else {
+        char r[24];
+        snprintf(r, sizeof(r), "{\"freq\":%u}", (unsigned)cfg_.freq);
+        replyRaw_(r);
+      }
     } else if (strcmp(key, "node_id") == 0) {
       char r[40];
       snprintf(r, sizeof(r), "{\"node_id\":\"%02X%02X%02X%02X%02X%02X\"}",
                nodeId_[0], nodeId_[1], nodeId_[2],
                nodeId_[3], nodeId_[4], nodeId_[5]);
+      replyRaw_(r);
+    } else if (strcmp(key, "sender_id") == 0) {
+      char r[28];
+      snprintf(r, sizeof(r), "{\"sender_id\":%u}", (unsigned)cfg_.senderId);
       replyRaw_(r);
     } else {
       replyRaw_("{\"err\":\"unknown_key\"}");
@@ -175,9 +207,10 @@ void BridgeApp::handleGetSet_(const char* buf) {
   } else if (strcmp(key, "tx_power") == 0) {
     long val;
     if (!parseNum(v, &val)) { replyRaw_("{\"err\":\"bad_value\"}"); return; }
-    // EIRP cap clamps DOWN, never rejects (compliance, never above 17).
+    // EIRP cap clamps DOWN, never rejects (compliance; ceiling is
+    // transport-dependent — 17 ESP-NOW, 12 FLRC).
     if (val < 0) val = 0;
-    if (val > ConfigStore::kMaxPower) val = ConfigStore::kMaxPower;
+    if (val > maxPower_) val = maxPower_;
     cfg_.txPower = (uint8_t)val;
     eff = val;
   } else if (strcmp(key, "stats_period") == 0) {
@@ -187,6 +220,11 @@ void BridgeApp::handleGetSet_(const char* buf) {
     cfg_.statsPeriod = (uint16_t)val;
     eff = val;
   } else if (strcmp(key, "pmk") == 0) {
+    if (!caps_.pmk) {
+      // FLRC tier: CCMP keys are an ESP-NOW concept (no esp_now peers).
+      replyRaw_("{\"err\":\"unsupported_transport\"}");
+      return;
+    }
     if (v[0] != '"') {
       // Value must be a quoted 32-hex-char run; the loop and the
       // closing-quote check below reject every other form.
@@ -209,7 +247,35 @@ void BridgeApp::handleGetSet_(const char* buf) {
     if (persistCb_) persistCb_(cfg_, persistCtx_);
     return;
   } else if (strcmp(key, "rate") == 0) {
-    replyRaw_("{\"err\":\"unsupported_transport\"}");
+    if (!caps_.rate) {
+      replyRaw_("{\"err\":\"unsupported_transport\"}");
+      return;
+    }
+    long val;
+    if (!parseNum(v, &val) ||
+        (val != 260 && val != 520 && val != 1040)) {
+      // Rate is a HARD boundary (FLRC BR/BW pairs): reject, never wrap.
+      replyRaw_("{\"err\":\"bad_value\"}");
+      return;
+    }
+    cfg_.rate = (uint16_t)val;
+    eff = val;  // applied at NEXT BOOT (radio re-init), like channel
+  } else if (strcmp(key, "freq") == 0) {
+    if (!caps_.freq) {
+      replyRaw_("{\"err\":\"unsupported_transport\"}");
+      return;
+    }
+    long val;
+    if (!parseNum(v, &val) || val < (long)ConfigStore::kMinFreq ||
+        val > (long)ConfigStore::kMaxFreq) {
+      // Band edge is a HARD boundary (2400-2483.5): reject, never wrap.
+      replyRaw_("{\"err\":\"bad_value\"}");
+      return;
+    }
+    cfg_.freq = (uint16_t)val;
+    eff = val;  // applied at NEXT BOOT (radio re-init)
+  } else if (strcmp(key, "sender_id") == 0) {
+    replyRaw_("{\"err\":\"read_only\"}");  // auto-generated identity
     return;
   } else {
     replyRaw_("{\"err\":\"unknown_key\"}");

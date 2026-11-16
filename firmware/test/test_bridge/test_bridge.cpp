@@ -361,6 +361,123 @@ static void test_ctrl_get_node_id() {
   TEST_ASSERT_TRUE(s.find("{\"node_id\":\"AABBCCDDEEFF\"}") == 0);
 }
 
+// ---- M4 Task 7: stats schema v2 + rate/freq/pmk caps + sender_id ----
+
+static void test_stats_v2_18_keys() {
+  Pair p; p.init();
+  feedCtrlStr(p, "{\"cmd\":\"stats\"}");
+  p.run(0, 40);
+  auto frames = p.decodeOut(p.a);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)frames.size());
+  std::string s(frames[0].begin(), frames[0].end());
+  TEST_ASSERT_TRUE(s.find("\"o_dropped\":0,\"lbt_giveup\":0,"
+                          "\"airtime_ms\":0,\"rssi\":null") !=
+                   std::string::npos);
+  p.a.t.setLastRssi(-60);  // mock: FLRC-style transport RSSI
+  feedCtrlStr(p, "{\"cmd\":\"stats\"}");
+  p.run(40, 80);
+  frames = p.decodeOut(p.a);
+  std::string s2(frames.back().begin(), frames.back().end());
+  TEST_ASSERT_TRUE(s2.find("\"rssi\":-60") != std::string::npos);
+}
+
+static flr::Config g_persisted;
+static void persistCap(const flr::Config& c, void*) { g_persisted = c; }
+
+static void test_rate_set_flrc_caps() {
+  Pair p; p.init();
+  p.a.app.setCaps(true, true, false);
+  g_persisted = flr::Config{};
+  p.a.app.onConfigPersist(persistCap, nullptr);
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"rate\",\"val\":520}");
+  p.run(0, 40);
+  auto frames = p.decodeOut(p.a);
+  std::string s(frames[0].begin(), frames[0].end());
+  TEST_ASSERT_TRUE(s.find("\"ok\":true") != std::string::npos);
+  TEST_ASSERT_TRUE(s.find("\"effective\":520") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT16(520, p.a.app.config().rate);
+  TEST_ASSERT_EQUAL_UINT16(520, g_persisted.rate);
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"rate\",\"val\":700}");
+  p.run(40, 80);
+  frames = p.decodeOut(p.a);
+  std::string s2(frames.back().begin(), frames.back().end());
+  TEST_ASSERT_TRUE(s2.find("\"err\":\"bad_value\"") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT16(520, p.a.app.config().rate);  // unchanged
+}
+
+static void test_rate_unsupported_espnow() {
+  Pair p; p.init();  // default caps = ESP-NOW behavior
+  feedCtrlStr(p, "{\"cmd\":\"get\",\"key\":\"rate\"}");
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"rate\",\"val\":520}");
+  p.run(0, 60);
+  auto frames = p.decodeOut(p.a);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)frames.size());
+  for (int i = 0; i < 2; ++i) {
+    std::string s(frames[i].begin(), frames[i].end());
+    TEST_ASSERT_TRUE(s.find("unsupported_transport") != std::string::npos);
+  }
+}
+
+static void test_freq_range() {
+  Pair p; p.init();
+  p.a.app.setCaps(true, true, false);
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"freq\",\"val\":2484}");
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"freq\",\"val\":2400}");
+  p.run(0, 60);
+  auto frames = p.decodeOut(p.a);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)frames.size());
+  std::string s1(frames[0].begin(), frames[0].end());
+  std::string s2(frames[1].begin(), frames[1].end());
+  TEST_ASSERT_TRUE(s1.find("\"err\":\"bad_value\"") != std::string::npos);
+  TEST_ASSERT_TRUE(s2.find("\"effective\":2400") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT16(2400, p.a.app.config().freq);
+}
+
+static void test_pmk_unsupported_flrc() {
+  Pair p; p.init();
+  p.a.app.setCaps(true, true, false);  // pmk cap off (FLRC)
+  feedCtrlStr(p,
+      "{\"cmd\":\"set\",\"key\":\"pmk\",\"val\":"
+      "\"00112233445566778899AABBCCDDEEFF\"}");
+  feedCtrlStr(p, "{\"cmd\":\"get\",\"key\":\"pmk\"}");
+  p.run(0, 60);
+  auto frames = p.decodeOut(p.a);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)frames.size());
+  for (int i = 0; i < 2; ++i) {
+    std::string s(frames[i].begin(), frames[i].end());
+    TEST_ASSERT_TRUE(s.find("unsupported_transport") != std::string::npos);
+  }
+  TEST_ASSERT_EQUAL_UINT8(0, p.a.app.config().pmk[0]);  // untouched
+}
+
+static void test_sender_id_get_read_only() {
+  Pair p; p.init();
+  flr::Config c;
+  c.senderId = 0xBEEF;
+  p.a.app.setConfig(c);
+  feedCtrlStr(p, "{\"cmd\":\"get\",\"key\":\"sender_id\"}");
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"sender_id\",\"val\":7}");
+  p.run(0, 60);
+  auto frames = p.decodeOut(p.a);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)frames.size());
+  std::string g(frames[0].begin(), frames[0].end());
+  std::string w(frames[1].begin(), frames[1].end());
+  TEST_ASSERT_TRUE(g.find("{\"sender_id\":48879}") != std::string::npos);
+  TEST_ASSERT_TRUE(w.find("\"err\":\"read_only\"") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT16(0xBEEF, p.a.app.config().senderId);
+}
+
+static void test_tx_power_clamped_to_caps() {
+  Pair p; p.init();
+  p.a.app.setMaxPower(12);  // FLRC ceiling
+  feedCtrlStr(p, "{\"cmd\":\"set\",\"key\":\"tx_power\",\"val\":30}");
+  p.run(0, 40);
+  auto frames = p.decodeOut(p.a);
+  std::string s(frames[0].begin(), frames[0].end());
+  TEST_ASSERT_TRUE(s.find("\"effective\":12") != std::string::npos);
+  TEST_ASSERT_EQUAL_UINT8(12, p.a.app.config().txPower);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_data_crosses_end_to_end);
@@ -383,5 +500,12 @@ int main() {
   RUN_TEST(test_ctrl_tx_power_effective_value);
   RUN_TEST(test_ctrl_val_form_validation);
   RUN_TEST(test_ctrl_get_node_id);
+  RUN_TEST(test_stats_v2_18_keys);
+  RUN_TEST(test_rate_set_flrc_caps);
+  RUN_TEST(test_rate_unsupported_espnow);
+  RUN_TEST(test_freq_range);
+  RUN_TEST(test_pmk_unsupported_flrc);
+  RUN_TEST(test_sender_id_get_read_only);
+  RUN_TEST(test_tx_power_clamped_to_caps);
   return UNITY_END();
 }

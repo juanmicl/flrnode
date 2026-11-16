@@ -36,6 +36,10 @@ class MockTransport : public flr::Transport {
 
   const flr::TransportStats& stats() const override { return stats_; }
 
+  // Test hook: expose a transport-reported RSSI (FLRC-style) without
+  // pumping frames. Context: tests. Blocking: never.
+  void setLastRssi(int16_t dbm) { stats_.lastRssi = dbm; }
+
   // Test helper: deliver a crafted frame to this transport as if the radio
   // received it (producer side of OWN ring).
   void inject(const uint8_t* data, size_t len) {

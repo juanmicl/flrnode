@@ -117,6 +117,10 @@ void FlrcTransport::pump() {
       radio_.finishTransmit();
       radio_.startReceive();  // back to continuous RX (readData forces
                               // standby, but re-arm lives in Task 5 too)
+      // Airtime accounting: RadioLib getTimeOnAir() is LoRa-only, so
+      // our own §7.3.2 math is the authority (CR is pinned to 3/4).
+      stats_.airtimeMs +=
+          flrcAirtimeUs(flrcRateToBr(rateKbps_), 3, txHead_.len) / 1000;
       txHeadValid_ = false;
       lbtAttempt_ = 0;
       completed = true;  // one radio transaction per pump tick

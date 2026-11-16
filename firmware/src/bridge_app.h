@@ -45,6 +45,20 @@ class BridgeApp {
   // The live config; get/set mutations land here (main wiring owns
   // persistence via onConfigPersist). Context: pump/loop. Blocking: O(1).
   const Config& config() const { return cfg_; }
+  // M4: transport capability caps. Defaults are the ESP-NOW tier
+  // (rate/freq unsupported, pmk = CCMP keys); the FLRC main wiring sets
+  // (true, true, false). Runtime flags — the core stays transport-
+  // agnostic. Context: setup, before serving CTRL. Blocking: never.
+  // Failure: none.
+  void setCaps(bool rate, bool freq, bool pmk) {
+    caps_.rate = rate;
+    caps_.freq = freq;
+    caps_.pmk = pmk;
+  }
+  // EIRP ceiling for the tx_power set path, transport-dependent
+  // (ESP-NOW 17 default, FLRC 12 — compliance.md).
+  // Context: setup. Blocking: never. Failure: none.
+  void setMaxPower(uint8_t dbm) { maxPower_ = dbm; }
 
  private:
   static void onRadio_(void* ctx, const uint8_t* d, size_t n, int16_t);
@@ -67,6 +81,12 @@ class BridgeApp {
   uint8_t oring_[1300];
   size_t oHead_ = 0, oTail_ = 0;
   uint32_t oDropped_ = 0;
+  struct {
+    bool rate = false;  // rate key supported (FLRC tier)
+    bool freq = false;  // freq key supported (FLRC tier)
+    bool pmk = true;    // pmk key supported (ESP-NOW CCMP)
+  } caps_;
+  uint8_t maxPower_ = ConfigStore::kMaxPower;
 };
 
 }  // namespace flr
