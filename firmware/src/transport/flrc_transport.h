@@ -99,6 +99,7 @@ class FlrcTransport : public Transport {
   void* ctx_ = nullptr;
   std::atomic<bool> sendFailed_{false};  // ISR/loop -> loop
   std::atomic<bool> txDone_{false};      // ISR -> loop (TX_DONE latch)
+  bool txInFlight_ = false;              // startTransmit sent, TX_DONE pend
   RingFrame txHead_{};                   // FIFO head being transmitted
   bool txHeadValid_ = false;
   uint8_t lbtAttempt_ = 0;

@@ -2,16 +2,38 @@
 #include <string.h>
 
 #ifdef ARDUINO
+#include <Arduino.h>
 #include <SPI.h>
+#endif
+#if defined(ARDUINO_ARCH_ESP32)
+#include <esp_system.h>  // esp_random(); RadioLib randomByte() is 0 on SX128x
 #endif
 
 namespace flr {
 namespace {
+
 FlrcTransport* g_self = nullptr;  // DIO1 C callback carries no context
+
+uint32_t flrNowMs() {
+#ifdef ARDUINO
+  return millis();
+#else
+  return radiolib_stub::nowMs;
+#endif
 }
 
+uint8_t defaultRng() {
+#if defined(ARDUINO_ARCH_ESP32)
+  return (uint8_t)(esp_random() & 0xFF);
+#else
+  return 0;  // native stub; tests inject via setRngForTest
+#endif
+}
+
+}  // namespace
+
 // First-failure gate: records the RadioLib stage + code for main's
-// boot error line and aborts begin().
+// boot error line.
 #define FLR_STAGE(call, stage)                            \
   do {                                                    \
     const int16_t _r = (call);                            \
@@ -61,8 +83,13 @@ bool FlrcTransport::begin() {
 
 #undef FLR_STAGE
 
-bool FlrcTransport::send(const uint8_t* /*data*/, size_t /*len*/) {
-  return false;  // implemented in Task 4
+bool FlrcTransport::send(const uint8_t* data, size_t len) {
+  if (len > kFlrcMtu) return false;  // RadioLib only checks 255; the
+                                     // 7-bit FLRC length header would
+                                     // wrap silently on air
+  if (!txFifo_.push(data, (uint16_t)len, 0)) return false;  // FIFO full
+  ++stats_.txOk;
+  return true;
 }
 
 void FlrcTransport::onFrame(FrameCb cb, void* ctx) {
@@ -71,13 +98,100 @@ void FlrcTransport::onFrame(FrameCb cb, void* ctx) {
 }
 
 void FlrcTransport::pump() {
-  // Implemented in Tasks 4/5 (TX state machine + RX drain).
+#if !defined(FLR_APP_BRIDGE)
+  // Ping-pong builds consume the radio failure here (M1 accounting;
+  // the error path below already requeued the frame). Bridge builds
+  // leave the flag to ArqSession via takeSendFailed (protocol.md 7.1,
+  // send failure = retry #1).
+  if (sendFailed_.load(std::memory_order_relaxed)) {
+    sendFailed_.store(false, std::memory_order_relaxed);
+    ++stats_.txFail;
+  }
+#endif
+  const uint32_t now = flrNowMs();
+  bool completed = false;
+  if (txInFlight_) {
+    if (txDone_.load(std::memory_order_relaxed)) {
+      txDone_.store(false, std::memory_order_relaxed);
+      txInFlight_ = false;
+      radio_.finishTransmit();
+      radio_.startReceive();  // back to continuous RX (readData forces
+                              // standby, but re-arm lives in Task 5 too)
+      txHeadValid_ = false;
+      lbtAttempt_ = 0;
+      completed = true;  // one radio transaction per pump tick
+    }
+  } else if (!txHeadValid_) {
+    if (txFifo_.pop(&txHead_)) {
+      txHeadValid_ = true;
+      lbtAttempt_ = 0;
+      lbtRetryAtMs_ = 0;
+    }
+  }
+  if (txHeadValid_ && !txInFlight_ && !completed) {
+    if (lbtRetryAtMs_ != 0 && (int32_t)(now - lbtRetryAtMs_) < 0) {
+      // mid-backoff: waiting out the random 1-15 slots
+    } else {
+      uint8_t slots = 0;
+      const LbtDecision d =
+          lbtDecide((int16_t)radio_.getRSSI(false), lbtAttempt_,
+                    rng_ ? rng_() : defaultRng(), &slots);
+      if (d == LbtDecision::Go) {
+        // Settle: the chip is in RX and the previous radio op is at
+        // least one loop tick old (>> the ~100 us the front end needs).
+        const int16_t r = radio_.startTransmit(txHead_.data, txHead_.len);
+        if (r != RADIOLIB_ERR_NONE) {
+          sendFailed_.store(true, std::memory_order_relaxed);
+#if !defined(FLR_APP_BRIDGE)
+          txFifo_.push(txHead_.data, txHead_.len, 0);  // auto-retry pool
+          ++stats_.txRetry;
+#endif
+          txHeadValid_ = false;
+          lbtAttempt_ = 0;
+          lbtRetryAtMs_ = 0;
+        } else {
+          txInFlight_ = true;
+        }
+      } else if (d == LbtDecision::Backoff) {
+        ++lbtAttempt_;
+        lbtRetryAtMs_ = now + (uint32_t)slots * kLbtSlotMs;
+      } else {  // GiveUp: a congested channel never burns an ARQ retry
+        ++stats_.lbtGiveup;
+        lbtAttempt_ = 0;  // fresh budget next tick; head STAYS queued
+        lbtRetryAtMs_ = 0;
+      }
+    }
+  }
+  RingFrame f;
+  while (ring_.pop(&f)) {  // ISR-fed from Task 5; tests feed ringPushIsr
+    ++stats_.rx;
+    stats_.lastRssi = f.rssi;
+    if (cb_) cb_(ctx_, f.data, f.len, f.rssi);
+  }
+  stats_.ringOverflow = ring_.overflowCount() + txFifo_.overflowCount();
 }
 
-bool FlrcTransport::takeSendFailed() { return false; }  // Task 4
+bool FlrcTransport::takeSendFailed() {
+  // Same relaxed load/store pair as espnow: single producer (radio
+  // error path), single consumer (bridge loop); no exchange() so the
+  // no-libatomic lx106 story stays identical.
+  if (sendFailed_.load(std::memory_order_relaxed)) {
+    sendFailed_.store(false, std::memory_order_relaxed);
+    ++stats_.txFail;  // bridge consumption point: radio loss lands here
+    return true;
+  }
+  return false;
+}
 
-void FLR_IRAM FlrcTransport::dio1Isr_() {}  // Task 4 (TX) / Task 5 (RX)
+void FLR_IRAM FlrcTransport::dio1Isr_() {
+  if (g_self == nullptr) return;
+  const uint16_t flags = g_self->radio_.getIrqStatus();
+  if (flags & RADIOLIB_SX128X_IRQ_TX_DONE)
+    g_self->txDone_.store(true, std::memory_order_relaxed);
+  // RX branch (RX_DONE + HEADER_VALID gating, ring push, re-arm)
+  // lands in Task 5.
+}
 
-void FlrcTransport::rxIsrBody_() {}         // Task 5
+void FlrcTransport::rxIsrBody_() {}  // Task 5
 
 }  // namespace flr

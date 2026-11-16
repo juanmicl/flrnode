@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ring_buffer.h"  // RSSI_NULL
+
 namespace flr {
 
 struct TransportStats {
@@ -11,6 +13,10 @@ struct TransportStats {
   uint32_t txRetry = 0;     // retries issued from pump()
   uint32_t rx = 0;          // frames delivered upward
   uint32_t ringOverflow = 0;  // rejected push attempts incl. len > 250
+  // FLRC-tier extras (defaults keep ESP-NOW and mocks unchanged):
+  uint32_t lbtGiveup = 0;         // busy channel > 8 LBT attempts
+  uint32_t airtimeMs = 0;         // accumulated TX airtime (own ToA math)
+  int16_t lastRssi = RSSI_NULL;   // RSSI of the last delivered frame
 };
 
 // Radio-agnostic transport. Implementations: EspNowTransport (hardware),
