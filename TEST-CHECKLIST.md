@@ -202,6 +202,16 @@ each distance. Expectation: RSSI decreases monotonically-ish, no loss
 cliff (a working link at 50 m @ 260 kbps is enough to green-light the
 Part 3 matrix; anomalies shape Part 2 instead).
 
+## Troubleshooting (M4)
+
+- Board freezes/wedges under traffic → suspect an ISR/loop SPI
+  collision on DIO1 (both contexts talk to the radio). The shipped
+  firmware clears TX flags inside the ISR (fc1956b); if a board was
+  flashed before that commit, reflash first. If it persists, paste
+  the last boot + stats lines into STATUS.md.
+- Boot error with `"stage":"beginFLRC"` → wiring/pin or variant
+  issue: re-check step 0 and the pin table (wiring.md).
+
 ## Verdict rule (M4 Part 1)
 
 M4 Part 1 bring-up passes with steps 0-2 PASS minimum (the owner tags

@@ -59,9 +59,14 @@ the Meshtastic `tlora_t3s3_v1` variant.
 
 ### Host hookup
 
-`flrn scan` sees the pair on `/dev/ttyACM*`; `flrn setup` writes the
-Reticulum SerialInterface block for the detected port (see
-host-setup.md).
+`flrn scan` enumerates CH340 USB-serial adapters only (the ESP-NOW
+tier's D1 minis) — the T3S3's native CDC ports (`/dev/ttyACM*`,
+Espressif VID) are NOT auto-discovered today (deferred gap, see
+STATUS.md). On this tier pass explicit ports everywhere: `flrn stats
+/dev/ttyACM0`, `flrn test /dev/ttyACM0 /dev/ttyACM1`,
+`flrn config … --port /dev/ttyACM0` (exactly as TEST-CHECKLIST M4
+does). `flrn setup` writes the Reticulum SerialInterface block for
+the given port (see host-setup.md).
 
 ## ESP-NOW tier: WEMOS D1 mini / ESP32 DevKit
 

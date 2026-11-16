@@ -214,3 +214,23 @@ hardware):
   scan/doctor (CH340-only today — pass --port), ESP8266 UART ring soak
   (unchanged). STOP: the human runs TEST-CHECKLIST M4 steps 0-4 and
   pastes results here; v0.5.0 tags at step 2 PASS minimum (owner call).
+- 2026-11-16 (M4 Part 1 review): independent whole-branch review
+  (fresh oracle lane over 0bc686d..c8f7141): 0 Critical / 3 Important
+  / 5 Minor; all five plan Review Focus hazards verified as genuinely
+  pinned. Fixed in one TDD pass: TX_DONE cleared inside the DIO1 ISR
+  (level-storm + loop-SPI collision guard, fc1956b); config defaults
+  clamped to the transport power ceiling on every load failure path —
+  no more phantom tx_power 17 on fresh FLRC boots, FakeBridge aligned
+  (67c5d76); wiring.md corrected (flrn scan is CH340-only — explicit
+  ports on the T3S3 tier) + M4 troubleshooting block. Counts after
+  the pass: native 112/112 in 12 suites, native_flrc 20/20 in 4
+  suites, 11/11 embedded envs, pytest 62/62. Deferred minors
+  (owner-visible, none blocking the bench): boot "fw" stays "m3" on
+  M4 builds (version gate passes; bump with the v0.5.0 tag decision),
+  clean v2 image boots print no "cfg" key (spec wording said v2),
+  stats.py docstrings still say "14 keys", ping-pong TX-error requeue
+  can drop a frame if the FIFO refilled mid-flight (unreachable at
+  ping cadence), LBT settle is one loop tick rather than a measured
+  >=100 us since last radio op (first suspect if phantom lbt_giveup
+  appears at bench). STOP stands: the human runs TEST-CHECKLIST M4
+  steps 0-4.
