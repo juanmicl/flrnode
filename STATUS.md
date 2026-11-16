@@ -169,3 +169,18 @@ hardware):
   fw+host wave, post-gates), fw version scheme, native-env transport
   compile check (CI gap), fix-pi-sd-wifi.sh placement, ESP8266 UART
   ring soak → M4 checklist.
+- 2026-11-16 (M4 kickoff): owner decision — the D1 mini tier reached its
+  practical ceiling; M3 bench gates and the twine upload stay deferred
+  (not dropped). Both LilyGO T3S3 (ESP32-S3 + SX1280) arrived. M4
+  design starts at a hardware bring-up gate (FLRC ping-pong on the T3S3
+  pair) before the full transport.
+- 2026-11-16 (M4 spec): frozen pre-spec resumed per its own resume
+  procedure (hardware in hand + M3 deferral lifted the pause). Research
+  deltas owner-approved same day: RadioLib 8.0.0 pin (beginFLRC config
+  structs, #1644 fixed) and Without-PA variant (NO setRfSwitchPins —
+  frozen doc over-generalized the PA-variant issue #1488). Formal spec
+  written: docs/internal/specs/2026-11-16-m4-flrc-transport-design.md
+  (Part 1 = transport + flrc_policy + native_flrc stub env + config
+  image v2 + wiring.md/compliance/protocol §7.2 amendments + M4
+  checklist; Parts 2-3 framed only). Awaiting owner spec review, then
+  writing-plans.
