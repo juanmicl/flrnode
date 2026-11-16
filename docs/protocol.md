@@ -244,14 +244,41 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   PDU queued for T_retry (counts as retry #1).
 - LR mode (ESP32 only): config flag, off by default.
 
-### 7.2 FLRC (SX1280 via RadioLib)
+### 7.2 FLRC (SX1280 via RadioLib 8.0.0)
 
-- 2440 MHz default. Rates 260/520/1040 kbps, BW per rate table in
-  docs/compliance.md. FEC on. Sync word 0x1424 (private network default).
-- LBT: channel scan before every burst; if busy, backoff 1-15 random
-  slots of 1 ms; give up after 8 attempts (`lbt_giveup++`), then the PDU
-  is requeued at the ARQ layer. This does NOT consume a retry.
-- Airtime accounting mandatory (feeds stats + future duty view).
+- LilyGO T3S3 "SX1280 2.4G **Without PA**" (docs/wiring.md; pins fixed
+  in firmware, variant chosen at build time — no RF switch on this
+  board).
+- Frequency: default 2440 MHz (config `freq`, 2400-2483, applied at
+  boot). Rates 260/520/1040 kbps (config `rate`; the RadioLib br map is
+  260/520/**1000** — "1040" names the BR_1_000_BW_1_2 pair, 1.04 Mbps).
+  FEC on (CR 3/4, passed explicitly: the generic struct default is
+  invalid on SX1280). Preamble 16 bits, shaping 0.5, radio CRC 3 B (the
+  HDLC CRC-16 stays the frame-layer authority).
+- Sync word: exactly 4 bytes (RadioLib rejects other lengths); default
+  `14 24 C5 A9`. The datasheet §16.4 PER trap is validated at init:
+  MSB pair `0x8C38`/`0x630E` → MSB bytes swapped; LSB pair ≤ `0x3EFF`
+  (prohibited with CR 3/4) → bit 14 set. A repair reports on the boot
+  line (`"warn":"sync word repaired"`).
+- Init order (first failure aborts with the stage on the boot error
+  line; the bridge stays up for CTRL diagnostics): SPI custom pins
+  8 MHz → Module → `beginFLRC` → high-sensitivity → validated sync
+  word → CRC-3 → variable length 127 → DIO1 ISR → continuous RX.
+- TX: static 8-frame FIFO (RadioLib has no internal send queue; ARQ
+  bursts up to 5 fragments). `send()` refuses len > 127 (RadioLib only
+  checks 255 — the 7-bit FLRC length header would wrap silently) and a
+  full FIFO; sendFragment_ ignores the refusal BY DESIGN (§5: the retry
+  ladder owns recovery — same semantics as an espnow driver-queue
+  refusal).
+- LBT before every TX: instant RSSI with the chip in RX (CAD does not
+  exist in FLRC); above **−66 dBm** (ETSI-derived at 12.5 dBm EIRP,
+  docs/compliance.md) → backoff 1-15 random slots × 1 ms; give up after
+  8 attempts (`lbt_giveup++`), the head frame STAYS queued and pump
+  retries with a fresh budget — this does NOT consume an ARQ retry.
+  Radio TX errors drop the head frame and set the send-failure flag
+  (§7.1 semantics: counts as retry #1).
+- Airtime accounting mandatory (own §7.3.2 math — RadioLib
+  `getTimeOnAir()` is LoRa-only; feeds stats + future duty view).
 
 ---
 
@@ -270,7 +297,8 @@ Replies are framed identically. Example pairs:
                                              "reason":"max_retries"}
 ```
 
-Keys: `channel rate tx_power pmk node_id stats_period`. Sets apply to
+Keys: `channel rate tx_power pmk node_id stats_period freq sender_id`
+(transport caps below — rate/freq are FLRC-only). Sets apply to
 flash and take effect on reboot EXCEPT `stats_period` (immediate).
 Unknown cmd → `{"err":"unknown_cmd"}`. JSON must be strict (no comments).
 On-air CTRL (ftype=3) uses the same schema minus `\n`, max 110 B.
@@ -293,21 +321,41 @@ never echoing the key). Valid keys and their semantics:
   1-3600 accepted, ≤ 0 or >3600 falls back to 5. The periodic stats
   emitter is deferred (v1 bridges originate no unsolicited wire
   frames); hosts poll with `{"cmd":"stats"}` (flrn `stats --watch`).
-- `rate`: get and set are refused with `unsupported_transport` on the
-  ESP-NOW transport (no runtime rate; revisited with the FLRC tier).
+- `rate`: FLRC-only. Get returns the configured value; set accepts
+  exactly 260, 520 or 1040 kbps (hard boundary — anything else is
+  `bad_value`), persists, and applies at the NEXT BOOT (radio
+  re-init, like `channel`); the reply carries the effective value. On
+  the ESP-NOW transport get and set are refused with
+  `unsupported_transport`.
+- `freq`: FLRC-only. Get/set in MHz; the band edge is a hard boundary
+  (2400-2483; outside → `bad_value`, never clamped). Boot-apply like
+  `rate`. ESP-NOW: `unsupported_transport`.
 - `node_id`: read-only; get returns the bridge's own MAC as upper-case
-  hex (plumbed from the boot-line MAC parse).
+  hex (plumbed from the boot-line MAC parse; on FLRC, from the efuse
+  MAC).
+- `sender_id`: read-only identity, auto-generated at first boot (or
+  v1-image migration) and persisted; get returns
+  `{"sender_id":<u16>}`; set is refused with `read_only`.
 - `pmk`: write-only — get is refused with `write_only`; set persists
-  the 16-byte key (exactly 32 hex chars). The key transits local USB
-  serial in plaintext; physical port access equals key access.
+  the 16-byte key (exactly 32 hex chars). ESP-NOW tier only: on FLRC
+  both get and set are refused with `unsupported_transport` (CCMP keys
+  are an esp_now concept; L1 confidentiality on the FLRC tier is RNS
+  end-to-end crypto — the sync word filters, it does not encrypt). The
+  key transits local USB serial in plaintext; physical port access
+  equals key access.
 
-The `stats` reply carries the full 14-key schema — the normative key
-list, inside `{"stats":{…}}`: `tx_frames tx_frags tx_retries tx_dropped
-tx_too_big tx_window_overflow meta_conflict rx_frags rx_delivered
-rx_dups rx_stale rx_window_overflow nak_sent ack_sent`.
+The `stats` reply carries the full 18-key schema (M4 v2) — the
+normative key list, inside `{"stats":{…}}`, in firmware emit order:
+`tx_frames tx_frags tx_retries tx_dropped tx_too_big tx_window_overflow
+meta_conflict rx_frags rx_delivered rx_dups rx_stale rx_window_overflow
+nak_sent ack_sent o_dropped lbt_giveup airtime_ms rssi`. `o_dropped`
+counts bytes dropped at the serial output ring (host not draining);
+`lbt_giveup`/`airtime_ms` are FLRC-tier counters; `rssi` is the last
+delivered frame's RSSI in dBm, or `null` on tiers that report none
+(ESP8266; hosts render null as a dash, distinct from a missing key).
 
 Error vocabulary (complete): `unknown_cmd`, `unknown_key`,
-`unsupported_transport`, `write_only`, `bad_value`. A bridge
+`unsupported_transport`, `write_only`, `read_only`, `bad_value`. A bridge
 receiving `get`/`set` on firmware that predates them replies
 `unknown_cmd` (hosts treat that as "firmware predates config
 support — reflash").
@@ -340,7 +388,7 @@ commands.
 | P-13| frag_cnt mismatch across same SEQ                     | newer cnt wins, re-fragment state reset, `meta_conflict++` |
 | P-14| L3 frame > 512 B                                      | rejected, `tx_too_big++` |
 | P-15| ver=2 PDU                                             | silent drop, `ver_drop++` |
-| P-16| LBT busy 8×                                           | requeue, no retry consumed |
+| P-16| LBT busy 8× / TX-FIFO full                            | LBT: head stays queued, no retry consumed; refused send (FIFO full) → ARQ ladder recovers |
 | P-17| 1000 frames @10 fps soak                              | 0 loss (cabled), mem stable |
 | P-18| CTRL roundtrip all cmds                                | schema-conformant replies |
 | P-19| Reset mid-burst                                        | resync ≤ 1 frame loss |

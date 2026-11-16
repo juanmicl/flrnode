@@ -57,7 +57,8 @@ flrnode/
 
 - **Core is transport-agnostic.** Never leak transport specifics above the
   `Transport` interface (pure virtual: `begin`, `send(frame)`, `onFrame(cb)`,
-  `stats()`).
+  `pump()`, `stats()`, plus the bridge-mode hook `takeSendFailed()` —
+  `firmware/src/core/transport.h` is the normative definition).
 - **HDLC framing** exactly as RNS `SerialInterface` expects:
   flag 0x7E, escape 0x7D (0x7E→0x7D 0x5E, 0x7D→0x7D 0x5D), CRC-16/XMODEM
   appended before flag of next frame. Frame limit = transport MTU.
