@@ -60,10 +60,12 @@ class FakeBridge:
         self.fw = fw
         self.opts = opts
         self.channel = opts.get("channel", 1)
-        self.tx_power = opts.get("tx_power", 17)
+        self.flrc = opts.get("flrc", False)  # M4 caps: rate/freq on, pmk off
+        # FLRC fresh images clamp to the 12 dBm ceiling (firmware
+        # defaults_clamp_to_maxpower); ESP-NOW keeps 17.
+        self.tx_power = opts.get("tx_power", 12 if self.flrc else 17)
         self.stats_period = opts.get("stats_period", 5)
         self.node_id = opts.get("node_id", DEFAULT_MAC)
-        self.flrc = opts.get("flrc", False)  # M4 caps: rate/freq on, pmk off
         self.rate = opts.get("rate", 260)
         self.freq = opts.get("freq", 2440)
         self.on_data = None            # wired by FakeBridgePair
@@ -283,10 +285,11 @@ class FakeBridge:
                 reply = {"ok": True, "effective": n}
         elif key == "tx_power":
             n = self._parse_num(val)
+            cap = 12 if self.flrc else 17  # transport EIRP ceiling
             if n is None:
                 reply = {"err": "bad_value"}
             else:
-                v = max(0, min(17, n))
+                v = max(0, min(cap, n))
                 self.tx_power = v
                 reply = {"ok": True, "effective": v}
         elif key == "stats_period":

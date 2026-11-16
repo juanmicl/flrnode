@@ -384,6 +384,8 @@ def test_config_rate_freq():
     assert cmd_config_get(bridges[0], "rate") == {"rate": 520}
     r = cmd_config_set(bridges, "freq", 2400, force=True)
     assert r["applied"][ports[0]] == 2400
+    r = cmd_config_set(bridges, "tx_power", 30, force=True)
+    assert r["applied"] == {ports[0]: 12, ports[1]: 12}  # FLRC ceiling
     with pytest.raises(ConfigError) as e:
         cmd_config_set(bridges, "rate", 700, force=True)
     assert "bad_value" in str(e.value)

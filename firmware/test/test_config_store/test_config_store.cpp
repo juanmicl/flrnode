@@ -181,6 +181,21 @@ static void test_v1_bad_checksum_rejected() {
   TEST_ASSERT_EQUAL_UINT8(1, out.channel);  // defaults
 }
 
+static void test_defaults_clamp_to_maxpower() {
+  // Review fix C: every load() FAILURE path hands back defaults — on
+  // an FLRC build (ceiling 12 set before load) those defaults must be
+  // clamped too, or a fresh unit reports tx_power 17 while the radio
+  // runs 12 (compliance-sensitive display + first image persists 17).
+  ConfigStore s;
+  s.setMaxPower(12);
+  uint8_t img[ConfigStore::kImage];
+  memset(img, 0xEE, sizeof(img));  // garbage: no valid magic/checksum
+  Config out;
+  bool mig = false;
+  TEST_ASSERT_FALSE(s.load(img, sizeof(img), &out, &mig));
+  TEST_ASSERT_EQUAL_UINT8(12, out.txPower);  // clamped default, not 17
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_defaults_match_spec);
@@ -195,5 +210,6 @@ int main() {
   RUN_TEST(test_v1_migrate);
   RUN_TEST(test_config_v1_migrate_clamps_power);
   RUN_TEST(test_v1_bad_checksum_rejected);
+  RUN_TEST(test_defaults_clamp_to_maxpower);
   return UNITY_END();
 }

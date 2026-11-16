@@ -40,7 +40,11 @@ void ConfigStore::clampFields_(Config* c) const {
 
 bool ConfigStore::load(const uint8_t* in, size_t n, Config* out,
                        bool* migratedV1) {
-  const Config dflt{};
+  // Defaults are CLAMPED to the active power ceiling: every failure
+  // path below hands them back, and an unclamped 17 would be reported
+  // (and first-persisted) on an FLRC build whose radio runs 12.
+  Config dflt{};
+  clampFields_(&dflt);
   if (migratedV1 != nullptr) *migratedV1 = false;
   // v1 image (24 B): [magic][channel][power][period:2][pmk:16]
   // [reserved:1][checksum:2] — the old checksum covers bytes 0..21.
