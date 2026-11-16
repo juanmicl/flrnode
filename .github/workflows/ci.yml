@@ -30,6 +30,8 @@ jobs:
       - run: pip install platformio
       - name: Native unit tests
         run: pio test -e native
+      - name: Native FLRC tests (RadioLib stub)
+        run: pio test -e native_flrc
       - name: Embedded builds (d1_mini + esp32_dev, pinger/ponger/bridge)
         run: pio run
 

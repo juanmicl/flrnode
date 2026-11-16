@@ -1,0 +1,112 @@
+#pragma once
+#include <stdint.h>
+#include <atomic>
+#include <RadioLib.h>
+
+#include "core/flrc_policy.h"
+#include "core/ring_buffer.h"
+#include "core/transport.h"
+
+// IRAM attribution: ESP32-family ISR flash constraint; harmless elsewhere.
+#if defined(ARDUINO_ARCH_ESP32)
+#define FLR_IRAM IRAM_ATTR
+#else
+#define FLR_IRAM
+#endif
+
+namespace flr {
+
+// FLRC transport over the SX1280 (RadioLib 8.0.0), LilyGO T3S3
+// "Without PA" variant. Pins are fixed per docs/wiring.md: SPI SCK 5 /
+// MISO 3 / MOSI 6, NSS 7, RST 8, BUSY 36, DIO1 9; NO RF switch on this
+// variant (compliance.md). Mirrors the EspNowTransport shape: SPSC RX
+// ring fed by the DIO1 ISR, a send-failure flag consumed by the bridge
+// (or by pump()'s own retry in ping-pong builds), and — because
+// RadioLib has no internal send queue — a static TX FIFO (flr::
+// RingBuffer reuse, 8 usable frames) drained one frame per pump() with
+// LBT before each startTransmit (protocol.md section 7.2).
+class FlrcTransport : public Transport {
+ public:
+  FlrcTransport();
+  // Set the operating frequency in MHz (default kFlrcFreqDefault).
+  // Call BEFORE begin(); begin() applies it to the radio.
+  // Context: setup. Blocking: never. Failure: none — bounds are the
+  // caller's duty (ConfigStore clamps to 2400-2483).
+  void setFrequency(uint16_t mhz) { freqMhz_ = mhz; }
+  // Set the rate in kbps: 260/520/1040 (default 260). Call BEFORE
+  // begin(). Context: setup. Blocking: never. Failure: none — the
+  // CTRL layer rejects other values before they get here.
+  void setRate(uint16_t kbps) { rateKbps_ = kbps; }
+  // Set TX power in dBm conducted (default kFlrcMaxPower; RadioLib's
+  // API is integer-only, chip ceiling 13). Call BEFORE begin().
+  // Context: setup. Blocking: never. Failure: none — begin() clamps
+  // to [0, kFlrcMaxPower] (EIRP basis, compliance.md).
+  void setTxPower(int8_t dbm) { txPower_ = dbm; }
+  // Radio bring-up in the M4 spec order (SPI pins -> module wiring ->
+  // beginFLRC -> high-sensitivity -> validated sync word -> CRC-3 ->
+  // variable length 127 -> DIO1 ISR -> continuous RX).
+  // Context: setup. Blocking: < 200 ms of SPI config writes.
+  // Failure: false on the first RadioLib error; lastInitStage() and
+  // lastInitErr() name it (main prints the boot error line and keeps
+  // CTRL alive for diagnostics).
+  bool begin() override;
+  // Queue one frame. Context: any task. Blocking: never (FIFO copy).
+  // Failure: false when len > kFlrcMtu (RadioLib would wrap the 7-bit
+  // FLRC header silently) or the TX FIFO is full (ARQ ladder recovers,
+  // arq_session.cpp ignores the return by design).
+  bool send(const uint8_t* data, size_t len) override;
+  // Registers the RX callback invoked by pump().
+  // Context: setup. Blocking: never. Failure: none.
+  void onFrame(FrameCb cb, void* ctx) override;
+  // Loop-side work: drain the RX ring into the callback and run one TX
+  // step (LBT -> startTransmit -> TX_DONE bookkeeping).
+  // Context: main loop. Blocking: bounded by ring capacity.
+  // Failure: none.
+  void pump() override;
+  // See Transport interface. Context: any. Blocking: never.
+  const TransportStats& stats() const override { return stats_; }
+  // Returns-and-clears a pending RADIO send failure (startTransmit
+  // error). LBT give-up never sets this. Context: loop. Blocking:
+  // never. Bridge consumes it as retry #1 (protocol.md 7.1).
+  bool takeSendFailed() override;
+  // Init diagnostics for main's boot error line.
+  // Context: any. Blocking: never. Failure: none.
+  int16_t lastInitErr() const { return initErr_; }
+  const char* lastInitStage() const { return initStage_; }
+  // True when the §16.4 validator repaired the sync word (boot warn).
+  // Context: any after begin(). Blocking: never. Failure: none.
+  bool syncRepaired() const { return syncRepaired_; }
+  // Test seam: LBT RNG source. Production default wraps the ESP32
+  // hardware RNG (RadioLib randomByte() returns 0 on SX128x).
+  // Context: setup (tests). Blocking: never. Failure: none.
+  using RngFn = uint8_t (*)();
+  void setRngForTest(RngFn r) { rng_ = r; }
+
+ private:
+  static void FLR_IRAM dio1Isr_();
+  void rxIsrBody_();  // shared ISR body (ISR context)
+
+  uint16_t freqMhz_ = kFlrcFreqDefault;
+  uint16_t rateKbps_ = 260;
+  int8_t txPower_ = kFlrcMaxPower;
+  // T3S3 Without-PA wiring (wiring.md): NSS 7, DIO1 9, RST 8, BUSY 36.
+  Module mod_;
+  SX1280 radio_;
+  RingBuffer ring_;    // RX: DIO1 ISR producer, pump consumer
+  RingBuffer txFifo_;  // TX: send producer, pump consumer (8 usable)
+  TransportStats stats_{};
+  FrameCb cb_ = nullptr;
+  void* ctx_ = nullptr;
+  std::atomic<bool> sendFailed_{false};  // ISR/loop -> loop
+  std::atomic<bool> txDone_{false};      // ISR -> loop (TX_DONE latch)
+  RingFrame txHead_{};                   // FIFO head being transmitted
+  bool txHeadValid_ = false;
+  uint8_t lbtAttempt_ = 0;
+  uint32_t lbtRetryAtMs_ = 0;
+  int16_t initErr_ = 0;
+  const char* initStage_ = "";
+  bool syncRepaired_ = false;
+  RngFn rng_ = nullptr;
+};
+
+}  // namespace flr
