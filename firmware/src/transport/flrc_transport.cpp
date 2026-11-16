@@ -185,13 +185,39 @@ bool FlrcTransport::takeSendFailed() {
 
 void FLR_IRAM FlrcTransport::dio1Isr_() {
   if (g_self == nullptr) return;
-  const uint16_t flags = g_self->radio_.getIrqStatus();
-  if (flags & RADIOLIB_SX128X_IRQ_TX_DONE)
-    g_self->txDone_.store(true, std::memory_order_relaxed);
-  // RX branch (RX_DONE + HEADER_VALID gating, ring push, re-arm)
-  // lands in Task 5.
+  g_self->rxIsrBody_();
 }
 
-void FlrcTransport::rxIsrBody_() {}  // Task 5
+void FlrcTransport::rxIsrBody_() {
+  // Minimal ISR work: read flags, latch TX, land one RX packet in the
+  // SPSC ring, re-arm. SPI reads at packet rate (ELRS pattern).
+  const uint16_t flags = radio_.getIrqStatus();
+  if (flags & RADIOLIB_SX128X_IRQ_TX_DONE)
+    txDone_.store(true, std::memory_order_relaxed);
+  if (!(flags & RADIOLIB_SX128X_IRQ_RX_DONE)) return;
+  // Requiring HEADER_VALID also covers HEADER_ERROR (mutually
+  // exclusive on the chip: no valid header drops right here).
+  const bool headerOk = (flags & RADIOLIB_SX128X_IRQ_HEADER_VALID) != 0;
+  const bool crcBad = (flags & RADIOLIB_SX128X_IRQ_CRC_ERROR) != 0;
+  if (!headerOk || crcBad) {
+    // Corrupted/unsynced frame: drop with no counter (LQ is the packet
+    // success rate); clear and re-arm — readData forces standby on the
+    // real chip, so RX must restart either way.
+    radio_.clearIrqStatus();
+    radio_.startReceive();
+    return;
+  }
+  size_t off = 0;
+  const size_t len = radio_.getPacketLength(true, &off);
+  uint8_t buf[kFlrcMtu];
+  if (len > 0 && len <= kFlrcMtu && off == 0) {
+    radio_.readData(buf, len);
+    ring_.push(buf, (uint16_t)len,
+               (int16_t)radio_.getRSSI(true));  // packet RSSI (rssiSync)
+  }  // len 0 / > 127 / nonzero offset: impossible via the variable-
+     // length header; guarded anyway so the ring stays clean.
+  radio_.clearIrqStatus();
+  radio_.startReceive();  // re-arm continuous RX
+}
 
 }  // namespace flr
