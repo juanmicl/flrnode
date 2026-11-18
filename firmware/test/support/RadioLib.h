@@ -194,16 +194,14 @@ class SX1280 {
   }
   int16_t finishTransmit() {
     radiolib_stub::addLog("finish_transmit");
+    radiolib_stub::irqFlags = 0;  // real impl: clearIrqStatus(ALL)+standby
     return radiolib_stub::finishTransmitResult;
   }
   uint16_t getIrqStatus() { return radiolib_stub::irqFlags; }
-  int16_t clearIrqStatus(uint16_t mask = RADIOLIB_SX128X_IRQ_ALL) {
-    radiolib_stub::irqFlags &= (uint16_t)~mask;
-    return RADIOLIB_ERR_NONE;
-  }
-  size_t getPacketLength(bool updateLen = true, size_t* offset = nullptr) {
+  // NOTE: real RadioLib 8.0.0 keeps clearIrqStatus() protected — the
+  // public clear path is finishTransmit(); the stub mirrors that.
+  size_t getPacketLength(bool updateLen = true) {
     (void)updateLen;
-    if (offset) *offset = 0;
     return radiolib_stub::rxLen;
   }
   int16_t readData(uint8_t* data, size_t len) {

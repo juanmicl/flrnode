@@ -49,10 +49,14 @@ static void rx_crc_error_dropped() {
       RADIOLIB_SX128X_IRQ_CRC_ERROR;
   const unsigned before = radiolib_stub::callCount;
   radiolib_stub::fireDio1();
-  // The drop path must RE-ARM RX from inside the ISR: exactly one new
-  // stub call (start_receive — clearIrqStatus is not logged). Without
-  // this count check the test would pass vacuously pre-implementation.
-  TEST_ASSERT_EQUAL_UINT32(before + 1, radiolib_stub::callCount);
+  // The drop path must RE-ARM RX from inside the ISR via the public
+  // clear path: exactly two new stub calls (finish_transmit clears the
+  // flags, start_receive re-arms — clearIrqStatus is protected in
+  // RadioLib 8.0.0). Without the count check the test would pass
+  // vacuously pre-implementation.
+  TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("finish_transmit",
+                           radiolib_stub::log[radiolib_stub::callCount - 2]);
   TEST_ASSERT_EQUAL_STRING("start_receive",
                            radiolib_stub::log[radiolib_stub::callCount - 1]);
   t.pump();
