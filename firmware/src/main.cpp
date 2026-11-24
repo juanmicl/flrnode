@@ -57,6 +57,13 @@ static void macHex(const uint8_t mac[6], char* out /*>=13*/) {
 #endif
 
 void setup() {
+#if defined(ARDUINO_ARCH_ESP32)
+  // The UART/CDC driver keeps 256 B by default; one 512 B L3 frame is up
+  // to ~1030 B on the wire (HDLC escaping) and the host writes it in one
+  // burst, so anything longer than ~250 B was truncated or lost on the
+  // T3S3 (bench 2026-11-24: a 400 B frame reached ARQ as 286 B).
+  Serial.setRxBufferSize(2048);
+#endif
   Serial.begin(921600);  // AGENTS.md SerialInterface rule (CDC nominal)
   ledInit();
 #if defined(FLR_TRANSPORT_FLRC)
