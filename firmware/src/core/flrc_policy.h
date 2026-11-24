@@ -15,6 +15,8 @@ constexpr uint8_t kFlrcMtu = 127;          // FLRC payload cap. RadioLib only
                                            // length header wraps silently —
                                            // WE enforce 127.
 constexpr size_t kFlrcMtuPayload = 123;    // 127 - 4 B L2 header (§4)
+// Measured 2026-11-24: the chip never stores an FLRC payload shorter than this.
+constexpr uint8_t kFlrcMinFrame = 6;
 constexpr uint8_t kFlrcMaxPower = 12;      // dBm conducted; RadioLib API is
                                            // integer-only, chip max 13
 constexpr uint16_t kFlrcFreqDefault = 2440;

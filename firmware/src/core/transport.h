@@ -45,6 +45,10 @@ class Transport {
   // Bridge-mode hook: returns-and-clears a pending send failure.
   // Default: none (mocks/tests). Context: loop. Blocking: never.
   virtual bool takeSendFailed() { return false; }
+  // Shortest frame the transport can deliver end to end (0 = no limit);
+  // the L2 sender pads or reshapes its PDUs below it. Context: any.
+  // Blocking: never. Failure: none.
+  virtual uint8_t minFrameLen() const { return 0; }
 };
 
 }  // namespace flr

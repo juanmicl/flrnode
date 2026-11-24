@@ -102,6 +102,7 @@ bool FlrcTransport::send(const uint8_t* data, size_t len) {
   if (len > kFlrcMtu) return false;  // RadioLib only checks 255; the
                                      // 7-bit FLRC length header would
                                      // wrap silently on air
+  if (len < kFlrcMinFrame) return false;  // far end: RX_DONE, no data stored
   if (!txFifo_.push(data, (uint16_t)len, 0)) return false;  // FIFO full
   ++stats_.txOk;
   return true;
@@ -156,15 +157,15 @@ void FlrcTransport::pump() {
           lbtDecide((int16_t)radio_.getRSSI(false), lbtAttempt_,
                     rng_ ? rng_() : defaultRng(), &slots);
       if (d == LbtDecision::Go) {
-        // Leave RX BEFORE staging the TX. RadioLib 8's startTransmit()
-        // keeps the chip in RX while it writes the packet (only the
-        // blocking transmit() calls standby() first) and TX/RX share the
-        // data buffer, so a packet arriving mid-staging overwrites the
-        // outgoing one (bench 2026-11-24: the far end's ACK/NAK bytes
-        // showed up in place of each data header).
+        // Leave RX BEFORE staging the TX, as RadioLib's blocking
+        // transmit() does: the async startTransmit() reconfigures packet
+        // params and writes the shared TX/RX data buffer while the chip
+        // is still in RX. Bench 2026-11-24: keeping the call; it was not
+        // the cause of the bridge loss.
         traceRl("standby", radio_.standby());
-        // Settle: the chip is in RX and the previous radio op is at
-        // least one loop tick old (>> the ~100 us the front end needs).
+        // The instant RSSI above was valid: the chip had been in RX for
+        // at least one loop tick before the LBT probe (>> the ~100 us
+        // the front end needs).
         const int16_t r = radio_.startTransmit(txHead_.data, txHead_.len);
         traceRl("startTransmit", r);
         if (r != RADIOLIB_ERR_NONE) {
@@ -221,6 +222,12 @@ bool FlrcTransport::takeSendFailed() {
   return false;
 }
 
+void FlrcTransport::armRx_() {
+  traceRl("variablePacketLengthMode",
+          radio_.variablePacketLengthMode(kFlrcMtu));
+  traceRl("startReceive", radio_.startReceive());
+}
+
 void FLR_IRAM FlrcTransport::dio1Isr_() {
   // Flag-only ISR. RadioLib methods must never run in interrupt
   // context: their SPI busy-waits call Arduino yield(), which is
@@ -246,7 +253,7 @@ void FlrcTransport::serviceIrq_() {
 #endif
   if (flags & RADIOLIB_SX128X_IRQ_TX_DONE) {
     traceRl("finishTransmit", radio_.finishTransmit());  // clears the flags
-    traceRl("startReceive", radio_.startReceive());
+    armRx_();
     txDone_.store(true, std::memory_order_relaxed);
   }
   if (!(flags & RADIOLIB_SX128X_IRQ_RX_DONE)) return;
@@ -296,7 +303,7 @@ void FlrcTransport::serviceIrq_() {
   // clear flags (and the standby readData left us in) is finishTransmit
   // -> startReceive (both public; ELRS-equivalent re-arm path).
   traceRl("finishTransmit", radio_.finishTransmit());
-  traceRl("startReceive", radio_.startReceive());  // re-arm continuous RX
+  armRx_();  // re-arm continuous RX (length restored first)
 }
 
 }  // namespace flr

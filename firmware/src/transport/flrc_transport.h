@@ -54,8 +54,10 @@ class FlrcTransport : public Transport {
   bool begin() override;
   // Queue one frame. Context: any task. Blocking: never (FIFO copy).
   // Failure: false when len > kFlrcMtu (RadioLib would wrap the 7-bit
-  // FLRC header silently) or the TX FIFO is full (ARQ ladder recovers,
-  // arq_session.cpp ignores the return by design).
+  // FLRC header silently), len < kFlrcMinFrame (the far-end chip would
+  // announce such a frame but never store its payload) or the TX FIFO
+  // is full (ARQ ladder recovers, arq_session.cpp ignores the return by
+  // design).
   bool send(const uint8_t* data, size_t len) override;
   // Registers the RX callback invoked by pump().
   // Context: setup. Blocking: never. Failure: none.
@@ -69,6 +71,10 @@ class FlrcTransport : public Transport {
   void pump() override;
   // See Transport interface. Context: any. Blocking: never.
   const TransportStats& stats() const override { return stats_; }
+  // Shortest frame this tier can deliver: kFlrcMinFrame (the chip
+  // stores no shorter FLRC payload; the L2 sender pads to it).
+  // Context: any. Blocking: never. Failure: none.
+  uint8_t minFrameLen() const override { return kFlrcMinFrame; }
   // Returns-and-clears a pending RADIO send failure (startTransmit
   // error). LBT give-up never sets this. Context: loop. Blocking:
   // never. Bridge consumes it as retry #1 (protocol.md 7.1).
@@ -91,6 +97,13 @@ class FlrcTransport : public Transport {
   // Loop-context radio work latched by dio1Isr_: read the RX packet
   // into the ring, finish TX, re-arm continuous RX.
   void serviceIrq_();
+  // Back to continuous RX with the packet-length field restored first:
+  // RadioLib's TX staging writes the sent length into it and
+  // startReceive() leaves it, so after a TX no longer frame is stored.
+  // Context: loop (serviceIrq_). Blocking: a few SPI transactions, like
+  // the startReceive it wraps. Failure: RadioLib errors are traced and
+  // otherwise ignored, as before.
+  void armRx_();
 
   std::atomic<bool> irqPending_{false};  // DIO1 ISR -> loop
 

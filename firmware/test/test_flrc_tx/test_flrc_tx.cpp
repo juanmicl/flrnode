@@ -35,11 +35,10 @@ static void fifo_depth_8() {
   TEST_ASSERT_EQUAL_UINT32(8, t.stats().txOk);
 }
 
-// RadioLib 8 leaves the chip in RX while startTransmit() stages the packet
-// (only its blocking transmit() calls standby() first), and TX and RX share
-// the data buffer: a packet arriving mid-staging lands on top of the
-// outgoing one (bench 2026-11-24: the far end's ACK/NAK bytes showed up in
-// place of each data header). The transport must leave RX BEFORE staging.
+// RadioLib 8's async startTransmit() reconfigures packet params and writes
+// the shared TX/RX data buffer while the chip is still in RX; its blocking
+// transmit() leaves RX first. The transport must do the same BEFORE
+// staging (bench 2026-11-24: this was not the cause of the bridge loss).
 static void tx_leaves_rx_before_staging() {
   flr::FlrcTransport t;
   beginOk(t);
@@ -72,9 +71,9 @@ static void flrc_tx_burst_order() {
     // Flag-only ISR: RadioLib calls never run in interrupt context.
     TEST_ASSERT_EQUAL_UINT32(before, radiolib_stub::callCount);
     t.pump();  // services TX_DONE: finish + re-arm + TX bookkeeping
-    TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+    TEST_ASSERT_EQUAL_UINT32(before + 3, radiolib_stub::callCount);
     TEST_ASSERT_EQUAL_STRING(
-        "finish_transmit", radiolib_stub::log[radiolib_stub::callCount - 2]);
+        "finish_transmit", radiolib_stub::log[radiolib_stub::callCount - 3]);
     TEST_ASSERT_EQUAL_STRING(
         "start_receive", radiolib_stub::log[radiolib_stub::callCount - 1]);
   }
@@ -111,8 +110,8 @@ static void start_transmit_error_sets_flag() {
   flr::FlrcTransport t;
   beginOk(t);
   radiolib_stub::startTransmitResult = RADIOLIB_ERR_INVALID_FREQUENCY;
-  uint8_t f[4] = {9, 9, 9, 9};
-  TEST_ASSERT_TRUE(t.send(f, 4));
+  uint8_t f[6] = {9, 9, 9, 9, 9, 9};  // kFlrcMinFrame: 4 B is refused now
+  TEST_ASSERT_TRUE(t.send(f, 6));
   t.pump();  // radio error -> flag set (non-bridge: requeued + txRetry)
   TEST_ASSERT_TRUE(t.takeSendFailed());
   TEST_ASSERT_FALSE(t.takeSendFailed());           // consumed once

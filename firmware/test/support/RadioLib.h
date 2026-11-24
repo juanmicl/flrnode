@@ -48,7 +48,8 @@ struct ConfigFLRC_t {
 
 // ---- knobs the tests drive (all inline: see layout note) ----
 namespace radiolib_stub {
-inline constexpr unsigned kLogCap = 32;
+// Fits test_flrc_tx's 5-frame burst at 5 logged calls per frame (33).
+inline constexpr unsigned kLogCap = 64;
 
 inline const char* log[kLogCap] = {nullptr};  // ordered call names
 inline unsigned callCount = 0;
@@ -60,6 +61,11 @@ inline uint8_t syncWord[4] = {0, 0, 0, 0};
 inline size_t syncLen = 0;
 inline uint8_t crcLen = 0;
 inline size_t varLenMax = 0;
+// Packet-length field (setPacketParams payLen), as the real chip keeps
+// it: TX staging writes the sent length into it (SX128x::stageMode TX
+// case) and startReceive() leaves it alone, so it is never restored
+// unless the caller does it. readData() stores nothing longer than it.
+inline size_t lenCfg = 0;
 inline int16_t beginFlrcResult = RADIOLIB_ERR_NONE;
 inline int16_t highSensResult = RADIOLIB_ERR_NONE;
 inline int16_t syncResult = RADIOLIB_ERR_NONE;
@@ -96,6 +102,7 @@ inline void resetStub() {
   syncLen = 0;
   crcLen = 0;
   varLenMax = 0;
+  lenCfg = 0;
   beginFlrcResult = highSensResult = syncResult = crcResult =
       varLenResult = startReceiveResult = startTransmitResult =
       finishTransmitResult = standbyResult = RADIOLIB_ERR_NONE;
@@ -177,6 +184,7 @@ class SX1280 {
   int16_t variablePacketLengthMode(size_t maxLen) {
     radiolib_stub::addLog("var_len_127");
     radiolib_stub::varLenMax = maxLen;
+    radiolib_stub::lenCfg = maxLen;
     return radiolib_stub::varLenResult;
   }
   void setDio1Action(void (*func)(void)) {
@@ -190,6 +198,7 @@ class SX1280 {
   int16_t startTransmit(const uint8_t* data, size_t len) {
     radiolib_stub::addLog("start_transmit");
     radiolib_stub::txLen = len;
+    radiolib_stub::lenCfg = len;  // staged TX length lands in the chip
     for (size_t i = 0; i < len && i < sizeof(radiolib_stub::txBuf); ++i)
       radiolib_stub::txBuf[i] = data[i];
     return radiolib_stub::startTransmitResult;
@@ -213,7 +222,11 @@ class SX1280 {
   int16_t readData(uint8_t* data, size_t len) {
     radiolib_stub::addLog("read_data");
     const size_t n = len < radiolib_stub::rxLen ? len : radiolib_stub::rxLen;
-    for (size_t i = 0; i < n; ++i) data[i] = radiolib_stub::rxBuf[i];
+    // Longer than the packet-length field: the chip stored nothing, so
+    // the shared data buffer still holds the last TX bytes.
+    const uint8_t* src = radiolib_stub::rxLen > radiolib_stub::lenCfg
+                             ? radiolib_stub::txBuf : radiolib_stub::rxBuf;
+    for (size_t i = 0; i < n; ++i) data[i] = src[i];
     return RADIOLIB_ERR_NONE;
   }
   float getRSSI(bool packet = false) {
