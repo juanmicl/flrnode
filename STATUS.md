@@ -258,3 +258,22 @@ hardware):
   peer; `FlrcTransport::send()` is the only TX path). Still pending:
   board B sanity, step 2 ping-pong, the pair half of step 3 and
   step 4 (second USB-C data cable or a battery).
+- 2026-11-24 (M4 bench, board B; agent-run on real hardware at the
+  owner's request, owner present): board B (USB serial
+  AC:27:6E:CD:5B:D0) passes the same single-board set — ponger boots
+  `{"t":"boot","fw":"m1","tp":"flrc"}` with no radio error; bridge
+  boots `{"t":"boot","fw":"m3","mode":"bridge","tp":"flrc",
+  "freq":2440,"rate":260,"sid":20846,"warn":"flrc"}` (sender_id
+  differs from board A's 62004; no "sync word repaired"; no "cfg" key
+  on the clean v2 image); flrn stats 18-key table all zero at idle;
+  get rate/freq/tx_power = 260/2440/12. Bench notes: a board only
+  enumerates once switched on (board B sat connected but off through
+  the first attempt and a 4-minute port watch); after a DTR/RTS reset
+  the CDC port can drop a few ms late, so a boot-line reader must
+  reopen on EIO (flrn's own probe path was unaffected on both
+  boards). Both boards now carry the bridge firmware at defaults
+  (260 kbps, 12 dBm, 2440 MHz). Still pending: step 2 ping-pong (one
+  board needs the pinger reflashed), the pair half of step 3 and
+  step 4 — second USB-C data cable or a battery; antennas on both
+  boards before any TX; with two CDC boards attached, tell them apart
+  by the boot-line sid (bare `flrn scan` lists CH340 ports only).
