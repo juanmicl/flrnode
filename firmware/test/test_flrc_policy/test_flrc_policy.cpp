@@ -55,13 +55,13 @@ static void rate_map() {
 }
 
 static void airtime_vector() {
-  // 16+21+32+16+1355+24 = 1464 bits @ 260 kbps -> 5631 us (ceil)
-  TEST_ASSERT_EQUAL_UINT32(5631, flrcAirtimeUs(260, 3, 127));
+  // 32+21+32+16+1355+24 = 1480 bits @ 260 kbps -> 5693 us (ceil)
+  TEST_ASSERT_EQUAL_UINT32(5693, flrcAirtimeUs(260, 3, 127));
 }
 
 static void airtime_cr4() {
-  // 16+21+32+16+256+24 = 365 bits @ 1000 kbps -> 365 us
-  TEST_ASSERT_EQUAL_UINT32(365, flrcAirtimeUs(1000, 4, 32));
+  // 32+21+32+16+256+24 = 381 bits @ 1000 kbps -> 381 us
+  TEST_ASSERT_EQUAL_UINT32(381, flrcAirtimeUs(1000, 4, 32));
 }
 
 int main() {

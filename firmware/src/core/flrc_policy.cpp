@@ -48,8 +48,8 @@ uint32_t flrcAirtimeUs(uint16_t br, uint8_t codingRate, size_t len) {
   } else {
     coded = (uint32_t)len * 8;                 // CR 1/1
   }
-  const uint32_t bits = 109 + coded;  // 16 pre + 21 TR + 32 sync + 16 hdr
-                                      // + 24 CRC-3
+  // preamble + 21 TR + 32 sync + 16 hdr + 24 CRC-3
+  const uint32_t bits = kFlrcPreambleBits + 93 + coded;
   return (bits * 1000 + br - 1) / br;  // ceiling of bits*1000/br us
 }
 

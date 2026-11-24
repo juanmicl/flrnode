@@ -18,6 +18,12 @@ constexpr size_t kFlrcMtuPayload = 123;    // 127 - 4 B L2 header (§4)
 constexpr uint8_t kFlrcMaxPower = 12;      // dBm conducted; RadioLib API is
                                            // integer-only, chip max 13
 constexpr uint16_t kFlrcFreqDefault = 2440;
+// Preamble length in bits (FLRC allows 4..32). 16 lost ~1% of the
+// packets a receiver got right after an RX restart (bench 2026-11-24,
+// ping-pong: 8-15 lost per 1000 with 16, 0 with 32): a freshly started
+// receiver needs more than ~60 us to acquire the carrier. Costs 16 bits
+// of airtime per frame.
+constexpr uint16_t kFlrcPreambleBits = 32;
 
 // Default 4-byte sync word. Passes the §16.4 trap clean (flrcSyncValidate).
 extern const uint8_t kFlrcSyncDefault[4];  // {0x14, 0x24, 0xC5, 0xA9}
@@ -48,10 +54,11 @@ bool flrcSyncValidate(uint8_t bytes[4]);
 // rejects as config bad_value).
 uint16_t flrcRateToBr(uint16_t rateKbps);
 
-// Time on air in microseconds for one FLRC frame (DS §7.3.2): preamble 16
-// + fixed timing-recovery 21 + sync 32 + header 16 + coded payload + CRC-3
-// 24 bits, divided by the bitrate. RadioLib getTimeOnAir() returns
-// ERR_WRONG_MODEM in FLRC, so this is the airtime authority for stats.
+// Time on air in microseconds for one FLRC frame (DS §7.3.2): preamble
+// kFlrcPreambleBits + fixed timing-recovery 21 + sync 32 + header 16 +
+// coded payload + CRC-3 24 bits, divided by the bitrate. RadioLib
+// getTimeOnAir() returns ERR_WRONG_MODEM in FLRC, so this is the airtime
+// authority for stats.
 // Context: any. Blocking: never. Failure: 0 on br == 0 or len > kFlrcMtu.
 uint32_t flrcAirtimeUs(uint16_t br, uint8_t codingRate, size_t len);
 

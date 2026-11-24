@@ -23,7 +23,7 @@ static void begin_init_order() {
                            radiolib_stub::cfg.bitRate);
   TEST_ASSERT_EQUAL_UINT8(3, radiolib_stub::cfg.codingRate);
   TEST_ASSERT_EQUAL_INT8(12, radiolib_stub::cfg.power);
-  TEST_ASSERT_EQUAL_UINT16(16, radiolib_stub::cfg.preambleLength);
+  TEST_ASSERT_EQUAL_UINT16(32, radiolib_stub::cfg.preambleLength);
   // Sync word: the §16.4-clean default, unmodified.
   TEST_ASSERT_EQUAL_UINT32(4, radiolib_stub::syncLen);
   TEST_ASSERT_EQUAL_UINT8_ARRAY(flr::kFlrcSyncDefault,
