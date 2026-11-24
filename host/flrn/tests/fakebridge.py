@@ -18,8 +18,16 @@ Mirrors the reviewed firmware exactly:
   after k payloads, scramble forwards in swapped pairs, corrupt=k flips
   a body byte of payload k (seed intact), duplicate=k delivers
   payload k twice.
+- Slow air: link_delay=s holds each frame s seconds before delivering
+  it; window=k REFUSES (does not queue) a frame arriving while k frames
+  are still undelivered, like the firmware's ARQ window
+  (tx_window_overflow). Either opt turns the air on; the sending bridge
+  then counts .tx_window_overflow (frames refused) and .max_lead (peak
+  of frames read from its host minus frames delivered to the peer — how
+  far the host ran ahead of the link).
 """
 
+import collections
 import json
 import os
 import pty
@@ -79,17 +87,31 @@ class FakeBridge:
         self._in_frame = False
         self._esc = False
         self._forwarded = 0
+        # Slow air: counters are test-visible.
+        self.slow_air = "link_delay" in opts or "window" in opts
+        self.tx_window_overflow = 0   # frames refused: window already full
+        self.max_lead = 0             # peak (frames read from host - delivered)
+        self._delivered = 0
+        self._lock = threading.Lock()
+        self._air_q = collections.deque()   # accepted, not yet delivered
+        self._air = None                    # the radio's worker thread
+        self._wake = threading.Event()      # set by stop()
 
     # -- lifecycle --------------------------------------------------------
     def start(self):
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        if self.slow_air:
+            self._air = threading.Thread(target=self._air_loop, daemon=True)
+            self._air.start()
 
     def stop(self):
         self._running = False
-        if self._thread:
-            self._thread.join(timeout=2)
+        self._wake.set()
+        for t in (self._thread, self._air):
+            if t:
+                t.join(timeout=2)
 
     # -- wire helpers -----------------------------------------------------
     def _send_framed(self, payload: bytes):
@@ -207,10 +229,41 @@ class FakeBridge:
             payload = payload[:1] + bytes([payload[1] ^ 0xFF]) + payload[2:]
         twice = self.opts.get("duplicate") == self._forwarded
         self._forwarded += 1
+        if not self.slow_air:
+            self._deliver(payload, twice)
+            return
+        with self._lock:
+            lead = self._forwarded - self._delivered
+            self.max_lead = max(self.max_lead, lead)
+            window = self.opts.get("window")
+            if window is not None and len(self._air_q) >= window:
+                self.tx_window_overflow += 1   # refused, never queued
+                return
+            self._air_q.append((payload, twice))
+
+    def _deliver(self, payload: bytes, twice: bool):
         if self.on_data:
             self.on_data(payload)
             if twice:
                 self.on_data(payload)
+
+    def _air_loop(self):
+        delay = self.opts.get("link_delay", 0)
+        while self._running:
+            with self._lock:
+                item = self._air_q[0] if self._air_q else None
+            if item is None:
+                self._wake.wait(0.002)
+                continue
+            self._wake.wait(delay)
+            if not self._running:
+                return    # stopped mid-air; the ptys are about to close
+            with self._lock:
+                # Slot freed and delivery counted BEFORE the write, so a
+                # host reacting to this frame never finds the slot taken.
+                self._air_q.popleft()
+                self._delivered += 1
+            self._deliver(*item)
 
     def _forward_from_air(self, payload: bytes):
         """A DATA payload that arrived over the air on the PEER bridge:

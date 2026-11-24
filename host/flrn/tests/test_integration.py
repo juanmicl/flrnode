@@ -281,6 +281,49 @@ def test_cli_test_fail_line_shows_delivered_over_sent(monkeypatch, capsys):
     assert "received 1/50" in out and "FAIL" in out and "PASS" not in out
 
 
+# ---- Paced writer: the bridge's ARQ window is 8 frames ----
+
+
+def test_link_test_paced_against_slow_windowed_link(capsys):
+    """The bench case behind pacing: a slow link (20 ms a frame) whose
+    ARQ window holds 8 frames. A 50-frame burst is refused beyond the
+    window; the paced writer keeps at most 8 frames unread at B, so
+    every frame arrives, nothing is refused, and the CLI exits 0."""
+    import flrn.cli as cli_mod
+    from flrn.commands.test import run_link_test
+    window = 8
+    pair = FakeBridgePair(link_delay=0.02, window=window)
+    ports = pair.start()
+    try:
+        r = run_link_test(ports[0], ports[1], n=50)
+        assert r["passed"] is True and r["received"] == 50
+        a = pair.bridges[0]
+        assert a.tx_window_overflow == 0       # nothing refused
+        assert a.max_lead <= window            # never more than a window ahead
+        assert cli_mod.main(["test", ports[0], ports[1]]) == 0
+    finally:
+        pair.stop()
+    assert "PASS" in capsys.readouterr().out
+
+
+def test_link_test_stalled_link_returns_within_timeout():
+    """Nothing reaches B inside the budget (the air holds every frame
+    longer than the run lasts): the writer, parked on a full window,
+    gives up at `timeout` with passed False."""
+    import time
+    from flrn.commands.test import run_link_test
+    pair = FakeBridgePair(link_delay=5)
+    ports = pair.start()
+    try:
+        t0 = time.monotonic()
+        r = run_link_test(ports[0], ports[1], n=50, timeout=1)
+        elapsed = time.monotonic() - t0
+    finally:
+        pair.stop()
+    assert r["passed"] is False and r["received"] == 0
+    assert elapsed < 5
+
+
 # ---- Review-fix wave 1 ----
 
 

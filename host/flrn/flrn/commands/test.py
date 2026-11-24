@@ -14,6 +14,12 @@ from .stats import parse_stats_reply
 # 512 is the L3 max).
 IN_ORDER_SIZES = (8, 64, 246, 247, 400, 512, 13, 100)
 
+# The bridge's ARQ window (docs/protocol.md Appendix B, W = 8). The
+# serial link has no flow control and the firmware REFUSES what the
+# window cannot hold (tx_window_overflow), so the test never keeps more
+# than this many frames written-but-not-yet-seen-at-B.
+IN_FLIGHT = 8
+
 
 def make_frames(n: int = 50) -> list[bytes]:
     """n test frames; first byte = frame index (the in-order witness),
@@ -54,6 +60,11 @@ def run_link_test(port_a: str, port_b: str, n: int = 50,
     allowed) is reported for diagnosis only. Raises PortBusyError /
     LinkTimeout / LinkError like the rest of the package.
 
+    The frames are paced, not burst: at most IN_FLIGHT are written
+    before one is read back at B, and sending and reading interleave
+    from the start. `timeout` is the whole capture's budget; a link
+    that stops delivering ends the run with passed False.
+
     Same-package note: raw DATA writes/reads use the links' `_ser`
     handle (BridgeLink.ctrl is CTRL-only by design)."""
     payloads = make_frames(n)
@@ -62,20 +73,21 @@ def run_link_test(port_a: str, port_b: str, n: int = 50,
     try:
         la.open()
         lb.open()
-        for f in payloads:
-            la._ser.write(frame(f))
-        la._ser.flush()
         deadline = time.monotonic() + timeout
         buf = b""
+        seen = sent = 0            # frames read at B / written to A
         # shortcut: the capture stops at the n-th frame, so a duplicate
         # trailing it is not seen — add a settle window if that matters.
-        while time.monotonic() < deadline:
+        while seen < n and time.monotonic() < deadline:
+            while sent < n and sent < seen + IN_FLIGHT:
+                la._ser.write(frame(payloads[sent]))
+                sent += 1
+            la._ser.flush()
             avail = getattr(lb._ser, "in_waiting", 0)
             chunk = lb._ser.read(avail if avail else 1)
             if chunk:
                 buf += chunk
-                if len(deframe(buf)) >= n:
-                    break
+                seen = len(deframe(buf))
     finally:
         la.close()
         lb.close()
