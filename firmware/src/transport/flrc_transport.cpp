@@ -1,5 +1,6 @@
 #include "transport/flrc_transport.h"
 #include <string.h>
+#include <stdio.h>
 
 #ifdef ARDUINO
 #include <Arduino.h>
@@ -29,6 +30,20 @@ uint8_t defaultRng() {
   return 0;  // native stub; tests inject via setRngForTest
 #endif
 }
+
+#if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
+// Bench tracing (build flag): any RadioLib error, with its call site.
+inline void traceRl(const char* where, int16_t st) {
+  if (st == RADIOLIB_ERR_NONE) return;
+  char line[96];
+  snprintf(line, sizeof(line),
+           "{\"t\":\"rl_err\",\"where\":\"%s\",\"st\":%d,\"ms\":%lu}", where,
+           (int)st, (unsigned long)millis());
+  Serial.println(line);
+}
+#else
+inline void traceRl(const char*, int16_t) {}
+#endif
 
 }  // namespace
 
@@ -64,7 +79,7 @@ bool FlrcTransport::begin() {
                        // generic RADIOLIB_FLRC_CR_2_3 is invalid on SX1280.
   cfg.power = txPower_ < 0 ? 0 : (txPower_ > kFlrcMaxPower ? kFlrcMaxPower
                                                            : txPower_);
-  cfg.preambleLength = 16;
+  cfg.preambleLength = kFlrcPreambleBits;  // 16-bit lost ~1% at a cold RX
   cfg.dataShaping = RADIOLIB_SHAPING_0_5;
   FLR_STAGE(radio_.beginFLRC(cfg), "beginFLRC");
   FLR_STAGE(radio_.setHighSensitivityMode(true), "setHighSensitivityMode");
@@ -98,6 +113,7 @@ void FlrcTransport::onFrame(FrameCb cb, void* ctx) {
 }
 
 void FlrcTransport::pump() {
+  serviceIrq_();  // DIO1 latch: read the packet / finish TX / re-arm RX
 #if !defined(FLR_APP_BRIDGE)
   // Ping-pong builds consume the radio failure here (M1 accounting;
   // the error path below already requeued the frame). Bridge builds
@@ -114,8 +130,8 @@ void FlrcTransport::pump() {
     if (txDone_.load(std::memory_order_relaxed)) {
       txDone_.store(false, std::memory_order_relaxed);
       txInFlight_ = false;
-      // The ISR already finished the TX and re-armed RX (level-asserted
-      // DIO1 discipline); this branch is bookkeeping only.
+      // serviceIrq_() already finished the TX and re-armed RX; this
+      // branch is bookkeeping only.
       // Airtime accounting: RadioLib getTimeOnAir() is LoRa-only, so
       // our own §7.3.2 math is the authority (CR is pinned to 3/4).
       stats_.airtimeMs +=
@@ -140,9 +156,17 @@ void FlrcTransport::pump() {
           lbtDecide((int16_t)radio_.getRSSI(false), lbtAttempt_,
                     rng_ ? rng_() : defaultRng(), &slots);
       if (d == LbtDecision::Go) {
+        // Leave RX BEFORE staging the TX. RadioLib 8's startTransmit()
+        // keeps the chip in RX while it writes the packet (only the
+        // blocking transmit() calls standby() first) and TX/RX share the
+        // data buffer, so a packet arriving mid-staging overwrites the
+        // outgoing one (bench 2026-11-24: the far end's ACK/NAK bytes
+        // showed up in place of each data header).
+        traceRl("standby", radio_.standby());
         // Settle: the chip is in RX and the previous radio op is at
         // least one loop tick old (>> the ~100 us the front end needs).
         const int16_t r = radio_.startTransmit(txHead_.data, txHead_.len);
+        traceRl("startTransmit", r);
         if (r != RADIOLIB_ERR_NONE) {
           sendFailed_.store(true, std::memory_order_relaxed);
 #if !defined(FLR_APP_BRIDGE)
@@ -154,6 +178,17 @@ void FlrcTransport::pump() {
           lbtRetryAtMs_ = 0;
         } else {
           txInFlight_ = true;
+#if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
+          {  // bench tracing (build flag): every TX started
+            char line[112];
+            snprintf(line, sizeof(line),
+                     "{\"t\":\"tx\",\"ms\":%lu,\"len\":%u,\"b0\":\"%02X\",\"seq\":%02X%02X}",
+                     (unsigned long)now, (unsigned)txHead_.len,
+                     (unsigned)txHead_.data[0], (unsigned)txHead_.data[1],
+                     (unsigned)txHead_.data[2]);
+            Serial.println(line);
+          }
+#endif
         }
       } else if (d == LbtDecision::Backoff) {
         ++lbtAttempt_;
@@ -166,7 +201,7 @@ void FlrcTransport::pump() {
     }
   }
   RingFrame f;
-  while (ring_.pop(&f)) {  // ISR-fed from Task 5; tests feed ringPushIsr
+  while (ring_.pop(&f)) {  // filled by serviceIrq_()
     ++stats_.rx;
     stats_.lastRssi = f.rssi;
     if (cb_) cb_(ctx_, f.data, f.len, f.rssi);
@@ -187,50 +222,81 @@ bool FlrcTransport::takeSendFailed() {
 }
 
 void FLR_IRAM FlrcTransport::dio1Isr_() {
-  if (g_self == nullptr) return;
-  g_self->rxIsrBody_();
+  // Flag-only ISR. RadioLib methods must never run in interrupt
+  // context: their SPI busy-waits call Arduino yield(), which is
+  // vPortYield() and panics from an ISR (bench 2026-11-24: "stack
+  // overflow in task loopTask" on the first TX_DONE). pump() does the
+  // radio work via serviceIrq_().
+  if (g_self != nullptr) {
+    g_self->irqPending_.store(true, std::memory_order_relaxed);
+  }
 }
 
-void FlrcTransport::rxIsrBody_() {
-  // Minimal ISR work: read flags, land one RX packet in the SPSC ring,
-  // finish/clear TX, re-arm. SPI reads at packet rate (ELRS pattern).
+void FlrcTransport::serviceIrq_() {
+  if (!irqPending_.load(std::memory_order_relaxed)) return;
+  irqPending_.store(false, std::memory_order_relaxed);
   const uint16_t flags = radio_.getIrqStatus();
+#if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
+  {  // bench tracing (build flag): every serviced IRQ, raw
+    char line[96];
+    snprintf(line, sizeof(line), "{\"t\":\"irq\",\"ms\":%lu,\"f\":\"0x%04X\"}",
+             (unsigned long)millis(), flags);
+    Serial.println(line);
+  }
+#endif
   if (flags & RADIOLIB_SX128X_IRQ_TX_DONE) {
-    // Clear the level-asserted DIO1 NOW — in-ISR finish + re-arm, the
-    // same pattern as the RX branch below. Deferring the clear to
-    // pump() would re-fire this ISR (each hit an SPI read) while pump
-    // makes its own SPI calls: non-reentrant wedge risk.
-    radio_.finishTransmit();
-    radio_.startReceive();
+    traceRl("finishTransmit", radio_.finishTransmit());  // clears the flags
+    traceRl("startReceive", radio_.startReceive());
     txDone_.store(true, std::memory_order_relaxed);
   }
   if (!(flags & RADIOLIB_SX128X_IRQ_RX_DONE)) return;
-  // Requiring HEADER_VALID also covers HEADER_ERROR (mutually
-  // exclusive on the chip: no valid header drops right here).
-  const bool headerOk = (flags & RADIOLIB_SX128X_IRQ_HEADER_VALID) != 0;
-  const bool crcBad = (flags & RADIOLIB_SX128X_IRQ_CRC_ERROR) != 0;
-  if (!headerOk || crcBad) {
-    // Corrupted/unsynced frame: drop with no counter (LQ is the packet
-    // success rate); clear flags via the public path and re-arm.
-    radio_.finishTransmit();
-    radio_.startReceive();
-    return;
-  }
-  size_t off = 0;  // real API exposes no offset variant (kept for
-  (void)off;       // documentation parity with the GFSK/BLE codecs)
+  // A good FLRC packet reports RX_DONE ALONE on the real chip: HEADER_VALID
+  // is not raised (bench 2026-11-24, t3s3_diag: flags 0x0002 on every good
+  // frame). Requiring it dropped every valid frame in silence.
+  const bool bad = (flags & (RADIOLIB_SX128X_IRQ_CRC_ERROR |
+                             RADIOLIB_SX128X_IRQ_HEADER_ERROR)) != 0;
   const size_t len = radio_.getPacketLength(true);
-  uint8_t buf[kFlrcMtu];
-  if (len > 0 && len <= kFlrcMtu) {
-    radio_.readData(buf, len);
-    ring_.push(buf, (uint16_t)len,
-               (int16_t)radio_.getRSSI(true));  // packet RSSI (rssiSync)
-  }  // len 0 / > 127: impossible via the variable-length header; guarded
-     // anyway so the ring stays clean.
+  if (!bad) {
+    uint8_t buf[kFlrcMtu];
+    if (len > 0 && len <= kFlrcMtu) {
+      traceRl("readData", radio_.readData(buf, len));
+#if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
+      {  // bench tracing (build flag): every PDU delivered to the ring
+        uint8_t dbgOff = 0;
+        (void)radio_.getPacketLength(true, &dbgOff);
+        char hx[4 * 12];
+        for (size_t k = 0; k < 12 && k < len; ++k) {
+          snprintf(hx + 3 * k, 4, "%02X ", (unsigned)buf[k]);
+        }
+        hx[3 * (len < 12 ? len : 12)] = '\0';
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "{\"t\":\"rx\",\"ms\":%lu,\"len\":%u,\"off\":%u,\"d\":\"%s\"}",
+                 (unsigned long)millis(), (unsigned)len, (unsigned)dbgOff, hx);
+        Serial.println(line);
+      }
+#endif
+      ring_.push(buf, (uint16_t)len,
+                 (int16_t)radio_.getRSSI(true));  // packet RSSI
+    }  // len 0 / > 127: impossible via the variable-length header; guarded
+       // anyway so the ring stays clean.
+  } else {
+    // Corrupt payload / bad header: drop with no counter (LQ is the
+    // packet success rate).
+#if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
+    // Bench tracing (build flag): what the receiver had to drop.
+    char line[96];
+    snprintf(line, sizeof(line),
+             "{\"t\":\"rx_drop\",\"ms\":%lu,\"f\":\"0x%04X\",\"len\":%u}",
+             (unsigned long)millis(), flags, (unsigned)len);
+    Serial.println(line);
+#endif
+  }
   // clearIrqStatus() is protected in RadioLib 8.0.0: the public way to
   // clear flags (and the standby readData left us in) is finishTransmit
   // -> startReceive (both public; ELRS-equivalent re-arm path).
-  radio_.finishTransmit();
-  radio_.startReceive();  // re-arm continuous RX
+  traceRl("finishTransmit", radio_.finishTransmit());
+  traceRl("startReceive", radio_.startReceive());  // re-arm continuous RX
 }
 
 }  // namespace flr

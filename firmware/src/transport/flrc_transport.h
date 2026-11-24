@@ -20,7 +20,9 @@ namespace flr {
 // "Without PA" variant. Pins are fixed per docs/wiring.md: SPI SCK 5 /
 // MISO 3 / MOSI 6, NSS 7, RST 8, BUSY 36, DIO1 9; NO RF switch on this
 // variant (compliance.md). Mirrors the EspNowTransport shape: SPSC RX
-// ring fed by the DIO1 ISR, a send-failure flag consumed by the bridge
+// ring filled by pump() from the DIO1 latch (the ISR itself only sets
+// a flag: RadioLib calls are not ISR-safe on Arduino), a send-failure
+// flag consumed by the bridge
 // (or by pump()'s own retry in ping-pong builds), and — because
 // RadioLib has no internal send queue — a static TX FIFO (flr::
 // RingBuffer reuse, 8 usable frames) drained one frame per pump() with
@@ -58,9 +60,11 @@ class FlrcTransport : public Transport {
   // Registers the RX callback invoked by pump().
   // Context: setup. Blocking: never. Failure: none.
   void onFrame(FrameCb cb, void* ctx) override;
-  // Loop-side work: drain the RX ring into the callback and run one TX
+  // Loop-side work: service the DIO1 latch (read the packet, finish
+  // TX, re-arm RX), drain the RX ring into the callback and run one TX
   // step (LBT -> startTransmit -> TX_DONE bookkeeping).
-  // Context: main loop. Blocking: bounded by ring capacity.
+  // Context: main loop. Blocking: bounded by ring capacity plus a few
+  // SPI transactions (< 2 ms) when a packet arrived.
   // Failure: none.
   void pump() override;
   // See Transport interface. Context: any. Blocking: never.
@@ -83,8 +87,12 @@ class FlrcTransport : public Transport {
   void setRngForTest(RngFn r) { rng_ = r; }
 
  private:
-  static void FLR_IRAM dio1Isr_();
-  void rxIsrBody_();  // shared ISR body (ISR context)
+  static void FLR_IRAM dio1Isr_();  // flag-only: latches irqPending_
+  // Loop-context radio work latched by dio1Isr_: read the RX packet
+  // into the ring, finish TX, re-arm continuous RX.
+  void serviceIrq_();
+
+  std::atomic<bool> irqPending_{false};  // DIO1 ISR -> loop
 
   uint16_t freqMhz_ = kFlrcFreqDefault;
   uint16_t rateKbps_ = 260;
@@ -92,13 +100,13 @@ class FlrcTransport : public Transport {
   // T3S3 Without-PA wiring (wiring.md): NSS 7, DIO1 9, RST 8, BUSY 36.
   Module mod_;
   SX1280 radio_;
-  RingBuffer ring_;    // RX: DIO1 ISR producer, pump consumer
+  RingBuffer ring_;    // RX: serviceIrq_ producer, pump consumer
   RingBuffer txFifo_;  // TX: send producer, pump consumer (8 usable)
   TransportStats stats_{};
   FrameCb cb_ = nullptr;
   void* ctx_ = nullptr;
-  std::atomic<bool> sendFailed_{false};  // ISR/loop -> loop
-  std::atomic<bool> txDone_{false};      // ISR -> loop (TX_DONE latch)
+  std::atomic<bool> sendFailed_{false};  // startTransmit error -> consumer
+  std::atomic<bool> txDone_{false};      // serviceIrq_ -> TX bookkeeping
   bool txInFlight_ = false;              // startTransmit sent, TX_DONE pend
   RingFrame txHead_{};                   // FIFO head being transmitted
   bool txHeadValid_ = false;

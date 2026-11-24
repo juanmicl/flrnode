@@ -35,6 +35,25 @@ static void fifo_depth_8() {
   TEST_ASSERT_EQUAL_UINT32(8, t.stats().txOk);
 }
 
+// RadioLib 8 leaves the chip in RX while startTransmit() stages the packet
+// (only its blocking transmit() calls standby() first), and TX and RX share
+// the data buffer: a packet arriving mid-staging lands on top of the
+// outgoing one (bench 2026-11-24: the far end's ACK/NAK bytes showed up in
+// place of each data header). The transport must leave RX BEFORE staging.
+static void tx_leaves_rx_before_staging() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t f[8] = {0};
+  TEST_ASSERT_TRUE(t.send(f, 8));
+  const unsigned before = radiolib_stub::callCount;
+  t.pump();  // pop head + LBT Go + TX
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("start_transmit",
+                           radiolib_stub::log[radiolib_stub::callCount - 1]);
+  TEST_ASSERT_EQUAL_STRING("standby",
+                           radiolib_stub::log[radiolib_stub::callCount - 2]);
+}
+
 static void flrc_tx_burst_order() {
   flr::FlrcTransport t;
   beginOk(t);  // stub default rssi -80: LBT Go on every decision
@@ -49,16 +68,15 @@ static void flrc_tx_burst_order() {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)i, radiolib_stub::txBuf[0]);
     const unsigned before = radiolib_stub::callCount;
     radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
-    radiolib_stub::fireDio1();  // ISR: finish + re-arm + latch NOW —
-    // DIO1 is level-asserted until cleared; deferring the clear to
-    // pump() re-fires the ISR (SPI reads) against pump's own SPI calls.
+    radiolib_stub::fireDio1();
+    // Flag-only ISR: RadioLib calls never run in interrupt context.
+    TEST_ASSERT_EQUAL_UINT32(before, radiolib_stub::callCount);
+    t.pump();  // services TX_DONE: finish + re-arm + TX bookkeeping
     TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
     TEST_ASSERT_EQUAL_STRING(
         "finish_transmit", radiolib_stub::log[radiolib_stub::callCount - 2]);
     TEST_ASSERT_EQUAL_STRING(
         "start_receive", radiolib_stub::log[radiolib_stub::callCount - 1]);
-    t.pump();  // bookkeeping only: NO new radio calls
-    TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
   }
   TEST_ASSERT_EQUAL_UINT32(5, logCountOf("start_transmit"));
   TEST_ASSERT_EQUAL_UINT32(5, logCountOf("finish_transmit"));
@@ -106,6 +124,7 @@ int main() {
   UNITY_BEGIN();
   RUN_TEST(flrc_send_128_rejected);
   RUN_TEST(fifo_depth_8);
+  RUN_TEST(tx_leaves_rx_before_staging);
   RUN_TEST(flrc_tx_burst_order);
   RUN_TEST(flrc_lbt_giveup_keeps_frame);
   RUN_TEST(start_transmit_error_sets_flag);

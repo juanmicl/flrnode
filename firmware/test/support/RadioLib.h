@@ -27,6 +27,7 @@
 #define RADIOLIB_SX128X_IRQ_TX_DONE 0x0001
 #define RADIOLIB_SX128X_IRQ_RX_DONE 0x0002
 #define RADIOLIB_SX128X_IRQ_HEADER_VALID 0x0010
+#define RADIOLIB_SX128X_IRQ_HEADER_ERROR 0x0020
 #define RADIOLIB_SX128X_IRQ_CRC_ERROR 0x0040
 #define RADIOLIB_SX128X_IRQ_ALL 0xFFFF
 #define RADIOLIB_SX128X_RX_TIMEOUT_INF 0xFFFF
@@ -67,6 +68,7 @@ inline int16_t varLenResult = RADIOLIB_ERR_NONE;
 inline int16_t startReceiveResult = RADIOLIB_ERR_NONE;
 inline int16_t startTransmitResult = RADIOLIB_ERR_NONE;
 inline int16_t finishTransmitResult = RADIOLIB_ERR_NONE;
+inline int16_t standbyResult = RADIOLIB_ERR_NONE;
 inline volatile uint16_t irqFlags = 0;
 inline int16_t instantRssi = -80;
 inline int16_t packetRssi = -71;
@@ -96,7 +98,7 @@ inline void resetStub() {
   varLenMax = 0;
   beginFlrcResult = highSensResult = syncResult = crcResult =
       varLenResult = startReceiveResult = startTransmitResult =
-      finishTransmitResult = RADIOLIB_ERR_NONE;
+      finishTransmitResult = standbyResult = RADIOLIB_ERR_NONE;
   irqFlags = 0;
   instantRssi = -80;
   packetRssi = -71;
@@ -196,6 +198,10 @@ class SX1280 {
     radiolib_stub::addLog("finish_transmit");
     radiolib_stub::irqFlags = 0;  // real impl: clearIrqStatus(ALL)+standby
     return radiolib_stub::finishTransmitResult;
+  }
+  int16_t standby() {
+    radiolib_stub::addLog("standby");
+    return radiolib_stub::standbyResult;
   }
   uint16_t getIrqStatus() { return radiolib_stub::irqFlags; }
   // NOTE: real RadioLib 8.0.0 keeps clearIrqStatus() protected — the
