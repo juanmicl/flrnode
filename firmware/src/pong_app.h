@@ -38,6 +38,13 @@ class PongApp {
   uint32_t tickNowMs_ = 0;        // last tick time, used by onFrame
   uint32_t lastHeartbeatAt_ = 0;  // rx count of the last heartbeat line
   bool finished_ = false;
+#ifdef FLR_M1_VERBOSE
+  // Bench tracing (build flag): one line per PING, emitted >= 20 ms after
+  // the fact so the serial write never delays the PONG it answers.
+  struct Trace { uint32_t seq; uint32_t ms; int16_t rssi; };
+  Trace trace_[8];
+  uint8_t traceN_ = 0;
+#endif
 };
 
 }  // namespace flr

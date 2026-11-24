@@ -294,6 +294,19 @@ void loop() {
 #endif
   yield();  // ESP8266 watchdog
 }
+#elif defined(FLR_APP_DIAG)
+// M4 bench radio diagnostic: interactive FLRC tester (diag_app.cpp).
+void flrDiagSetup();
+void flrDiagLoop();
+
+void setup() {
+  flrDiagSetup();
+}
+
+void loop() {
+  flrDiagLoop();
+  yield();
+}
 #else
-#error "Define FLR_APP_BRIDGE or FLR_ROLE_PINGER/FLR_ROLE_PONGER"
+#error "Define FLR_APP_BRIDGE, FLR_ROLE_PINGER/FLR_ROLE_PONGER or FLR_APP_DIAG"
 #endif

@@ -68,6 +68,15 @@ void PingApp::onFrame(const uint8_t* data, size_t len, int16_t /*rssi*/) {
   rttLast_ = rtt;
   insertRtt_(rtt);
   ++rx_;
+#ifdef FLR_M1_VERBOSE
+  {
+    char line[96];  // bench tracing (build flag)
+    snprintf(line, sizeof(line),
+             "{\"t\":\"pong\",\"seq\":%lu,\"rtt\":%u,\"ms\":%lu}",
+             (unsigned long)d.seq, rtt, (unsigned long)nowMs_);
+    emit_(line);
+  }
+#endif
 }
 
 void PingApp::insertRtt_(uint16_t ms) {
