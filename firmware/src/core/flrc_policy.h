@@ -26,6 +26,12 @@ constexpr uint16_t kFlrcFreqDefault = 2440;
 // receiver needs more than ~60 us to acquire the carrier. Costs 16 bits
 // of airtime per frame.
 constexpr uint16_t kFlrcPreambleBits = 32;
+// Turnaround hold: after a TX the far end needs ~2-2.5 ms before it
+// listens again, so the next TX waits this long after TX_DONE is
+// serviced. Bench 2026-11-24/25 (bridge, 260 kbps, 46 fragment
+// transitions): no hold -> 26 tx retries, 8 NAK rounds; a 1 ms hold ->
+// 0 and 0. 2 ms for margin. Costs ~1 ms per fragment per ms of hold.
+constexpr uint32_t kFlrcTurnaroundMs = 2;
 
 // Default 4-byte sync word. Passes the §16.4 trap clean (flrcSyncValidate).
 extern const uint8_t kFlrcSyncDefault[4];  // {0x14, 0x24, 0xC5, 0xA9}

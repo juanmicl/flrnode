@@ -64,7 +64,8 @@ class FlrcTransport : public Transport {
   void onFrame(FrameCb cb, void* ctx) override;
   // Loop-side work: service the DIO1 latch (read the packet, finish
   // TX, re-arm RX), drain the RX ring into the callback and run one TX
-  // step (LBT -> startTransmit -> TX_DONE bookkeeping).
+  // step (LBT -> startTransmit -> TX_DONE bookkeeping). After a TX_DONE
+  // the next TX waits kFlrcTurnaroundMs: the far end is still deaf.
   // Context: main loop. Blocking: bounded by ring capacity plus a few
   // SPI transactions (< 2 ms) when a packet arrived.
   // Failure: none.
@@ -125,6 +126,15 @@ class FlrcTransport : public Transport {
   bool txHeadValid_ = false;
   uint8_t lbtAttempt_ = 0;
   uint32_t lbtRetryAtMs_ = 0;
+  // Turnaround hold: txDoneAtMs_ is when pump() last serviced a TX_DONE
+  // and txHold_ stays true until kFlrcTurnaroundMs has passed since
+  // then (unsigned elapsed time, so the millis() wrap is harmless).
+  // Only the TX start waits: the RX re-arm, the ring drain and the LBT
+  // budget do not, and an RX never holds (an ACK goes out at once).
+  // Context: loop (pump). Blocking: never; the frame stays queued.
+  // Failure: none.
+  uint32_t txDoneAtMs_ = 0;
+  bool txHold_ = false;
   int16_t initErr_ = 0;
   const char* initStage_ = "";
   bool syncRepaired_ = false;

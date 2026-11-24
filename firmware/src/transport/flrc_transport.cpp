@@ -126,6 +126,9 @@ void FlrcTransport::pump() {
   }
 #endif
   const uint32_t now = flrNowMs();
+  if (txHold_ && (uint32_t)(now - txDoneAtMs_) >= kFlrcTurnaroundMs) {
+    txHold_ = false;  // hold over; checked every tick, head queued or not
+  }
   bool completed = false;
   if (txInFlight_) {
     if (txDone_.load(std::memory_order_relaxed)) {
@@ -140,6 +143,10 @@ void FlrcTransport::pump() {
       txHeadValid_ = false;
       lbtAttempt_ = 0;
       completed = true;  // one radio transaction per pump tick
+      // Turnaround hold (kFlrcTurnaroundMs): the far end is still
+      // re-arming its RX. `now` is taken after that re-arm above.
+      txDoneAtMs_ = now;
+      txHold_ = true;
     }
   } else if (!txHeadValid_) {
     if (txFifo_.pop(&txHead_)) {
@@ -149,7 +156,10 @@ void FlrcTransport::pump() {
     }
   }
   if (txHeadValid_ && !txInFlight_ && !completed) {
-    if (lbtRetryAtMs_ != 0 && (int32_t)(now - lbtRetryAtMs_) < 0) {
+    if (txHold_) {
+      // turnaround hold: only the TX start waits. No LBT probe, so no
+      // attempt is spent and no backoff is scheduled before its time.
+    } else if (lbtRetryAtMs_ != 0 && (int32_t)(now - lbtRetryAtMs_) < 0) {
       // mid-backoff: waiting out the random 1-15 slots
     } else {
       uint8_t slots = 0;
