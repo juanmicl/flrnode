@@ -204,6 +204,11 @@ Part 3 matrix; anomalies shape Part 2 instead).
 
 ## Troubleshooting (M4)
 
+- Boot loop with `Detected size(4096k) smaller than the size in the
+  binary image header(8192k)` and `assert failed: do_core_init` → the
+  board carries a 4 MB flash chip and was flashed with a pre-fix 8 MB
+  build. Reflash from the current platformio.ini (the t3s3 envs are
+  4 MB; that image also boots on 8 MB boards).
 - Board freezes/wedges under traffic → suspect an ISR/loop SPI
   collision on DIO1 (both contexts talk to the radio). The shipped
   firmware clears TX flags inside the ISR (fc1956b); if a board was
