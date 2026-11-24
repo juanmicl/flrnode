@@ -53,6 +53,7 @@ def test_link_test_two_fake_bridges():
     from flrn.commands.test import run_link_test
     result = run_link_test(ports[0], ports[1], n=10)
     assert result["in_order"] is True and result["received"] == 10
+    assert result["passed"] is True
     pair.stop()
 
 
@@ -187,13 +188,97 @@ def test_run_link_test_partial_capture_and_scramble():
     from flrn.commands.test import run_link_test
     r = run_link_test(ports[0], ports[1], n=10, timeout=3)
     assert r["received"] == 3 and r["in_order"] is True
+    assert r["passed"] is False                 # 7 frames lost
     partial.stop()
 
     scrambled = FakeBridgePair(scramble=True)
     ports = scrambled.start()
     r = run_link_test(ports[0], ports[1], n=10, timeout=3)
     assert r["in_order"] is False
+    assert r["passed"] is False                 # all delivered, bytes changed
     scrambled.stop()
+
+
+def test_link_test_one_of_50_delivered_is_fail():
+    """The bench case: 1 of 50 frames delivered. The seeds are trivially
+    ascending (in_order — the old verdict — says PASS), but the gate is
+    exact delivery, so `passed` is False."""
+    pair = FakeBridgePair(drop_after=1)
+    ports = pair.start()
+    try:
+        from flrn.commands.test import run_link_test
+        r = run_link_test(ports[0], ports[1], n=50, timeout=3)
+        assert (r["sent"], r["received"]) == (50, 1)
+        assert r["in_order"] is True and r["passed"] is False
+    finally:
+        pair.stop()
+
+
+def test_link_test_changed_byte_is_fail():
+    """Every frame delivered, in order, one body byte changed: content
+    integrity is part of the verdict, not just the seed order."""
+    pair = FakeBridgePair(corrupt=1)
+    ports = pair.start()
+    try:
+        from flrn.commands.test import run_link_test
+        r = run_link_test(ports[0], ports[1], n=10, timeout=3)
+        assert r["received"] == 10 and r["in_order"] is True
+        assert r["passed"] is False
+    finally:
+        pair.stop()
+
+
+def test_link_test_duplicate_frame_is_fail():
+    """A frame delivered twice fails the gate. The count is not asserted:
+    the capture stops at the first read holding n frames, so it is 10 or
+    11 depending on chunking (the duplicate sits inside either window)."""
+    pair = FakeBridgePair(duplicate=4)
+    ports = pair.start()
+    try:
+        from flrn.commands.test import run_link_test
+        r = run_link_test(ports[0], ports[1], n=10, timeout=3)
+        assert r["passed"] is False and r["in_order"] is False
+    finally:
+        pair.stop()
+
+
+def test_cli_test_exit_code_follows_passed(capsys):
+    """`flrn test` gates on `passed`: exit 0 + PASS only when every frame
+    came back intact, else exit 1 + FAIL; --json carries the flag."""
+    import flrn.cli as cli_mod
+    for opts, code in (({}, 0), ({"scramble": True}, 1)):
+        pair = FakeBridgePair(**opts)
+        ports = pair.start()
+        try:
+            assert cli_mod.main(["test", ports[0], ports[1],
+                                 "-n", "10"]) == code
+            assert ("PASS" in capsys.readouterr().out) is (code == 0)
+            assert cli_mod.main(["test", ports[0], ports[1], "-n", "10",
+                                 "--json"]) == code
+            assert json.loads(capsys.readouterr().out)["passed"] \
+                is (code == 0)
+        finally:
+            pair.stop()
+
+
+def test_cli_test_fail_line_shows_delivered_over_sent(monkeypatch, capsys):
+    """The bench case through the CLI (default -n 50, 1 delivered): exit 1
+    and the line says how many of the sent frames arrived — no PASS token
+    for a `grep PASS` gate to trip on. The capture timeout is shortened
+    so the test does not sit out the 20 s default."""
+    import flrn.cli as cli_mod
+    from flrn.commands.test import run_link_test
+    monkeypatch.setattr(cli_mod, "run_link_test",
+                        lambda a, b, n=50: run_link_test(a, b, n=n,
+                                                         timeout=3))
+    pair = FakeBridgePair(drop_after=1)
+    ports = pair.start()
+    try:
+        assert cli_mod.main(["test", ports[0], ports[1]]) == 1
+    finally:
+        pair.stop()
+    out = capsys.readouterr().out
+    assert "received 1/50" in out and "FAIL" in out and "PASS" not in out
 
 
 # ---- Review-fix wave 1 ----

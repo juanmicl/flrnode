@@ -25,7 +25,7 @@ Requires Python 3.10+ and a FLRNode bridge on USB (CH340, 921600 8N1).
 | `flrn stats PORT` | live ARQ counters (14-key schema, `--watch` to poll) |
 | `flrn config get KEY --port P` | read a setting (channel, tx_power, …) |
 | `flrn config set KEY VAL --all-bridges` | apply to both bridges (clamped, persisted) |
-| `flrn test PORT_A PORT_B` | over-air link test: 50 frames, in-order verdict + ARQ counters |
+| `flrn test PORT_A PORT_B` | over-air link test: 50 frames must all arrive in order and unchanged (PASS/exit 0, otherwise FAIL/exit 1) + ARQ counters |
 | `flrn doctor` | health checks with actionable fixes (ports, fw skew, rnsd, config) |
 | `flrn setup` | write the RNS SerialInterface config for an attached bridge |
 

@@ -15,7 +15,9 @@ Mirrors the reviewed firmware exactly:
   keys to test the "-" fill).
 - DATA frames (flag/escape/flag, NO FCS) are forwarded to the paired
   bridge (FakeBridgePair wires them) — drop_after stops forwarding
-  after k payloads, scramble forwards in swapped pairs.
+  after k payloads, scramble forwards in swapped pairs, corrupt=k flips
+  a body byte of payload k (seed intact), duplicate=k delivers
+  payload k twice.
 """
 
 import json
@@ -200,9 +202,15 @@ class FakeBridge:
             return
         if self.opts.get("scramble") and self._forwarded % 2 == 1:
             payload = bytes(reversed(payload))
+        if self.opts.get("corrupt") == self._forwarded:
+            # one body byte damaged on the air; the seed byte survives
+            payload = payload[:1] + bytes([payload[1] ^ 0xFF]) + payload[2:]
+        twice = self.opts.get("duplicate") == self._forwarded
         self._forwarded += 1
         if self.on_data:
             self.on_data(payload)
+            if twice:
+                self.on_data(payload)
 
     def _forward_from_air(self, payload: bytes):
         """A DATA payload that arrived over the air on the PEER bridge:

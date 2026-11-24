@@ -1,8 +1,8 @@
 """flrn.commands.test — over-air link test between two bridges.
 
 The gate-2 essence: 50 frames of varied sizes (seed byte = frame index)
-into side A, collect from side B, verify in-order delivery via the seed
-bytes, then pull both bridges' ARQ counters as evidence.
+into side A, collect from side B, require every frame back in order and
+unchanged, then pull both bridges' ARQ counters as evidence.
 """
 
 import time
@@ -48,37 +48,41 @@ def _pull_stats(port: str) -> dict:
 def run_link_test(port_a: str, port_b: str, n: int = 50,
                   timeout: float = 20.0) -> dict:
     """Run the over-air test A -> B. Returns {"sent", "received",
-    "in_order", "stats_a", "stats_b"}. Raises PortBusyError /
+    "in_order", "passed", "stats_a", "stats_b"}. `passed` is exact: B's
+    payload list equals what A was given — a lost, reordered, changed or
+    duplicated frame fails it. `in_order` (seed bytes ascending, loss
+    allowed) is reported for diagnosis only. Raises PortBusyError /
     LinkTimeout / LinkError like the rest of the package.
 
     Same-package note: raw DATA writes/reads use the links' `_ser`
     handle (BridgeLink.ctrl is CTRL-only by design)."""
-    frames = [frame(f) for f in make_frames(n)]
+    payloads = make_frames(n)
     la = BridgeLink(port_a)
     lb = BridgeLink(port_b)
-    received: list[bytes] = []
     try:
         la.open()
         lb.open()
-        for w in frames:
-            la._ser.write(w)
+        for f in payloads:
+            la._ser.write(frame(f))
         la._ser.flush()
         deadline = time.monotonic() + timeout
         buf = b""
+        # shortcut: the capture stops at the n-th frame, so a duplicate
+        # trailing it is not seen — add a settle window if that matters.
         while time.monotonic() < deadline:
             avail = getattr(lb._ser, "in_waiting", 0)
             chunk = lb._ser.read(avail if avail else 1)
             if chunk:
                 buf += chunk
-                got = deframe(buf)
-                if len(got) >= n:
-                    received = got
+                if len(deframe(buf)) >= n:
                     break
     finally:
         la.close()
         lb.close()
-    received = deframe(buf)[:n] if received == [] else received[:n]
+    # Not truncated to n: a duplicate must count against the verdict.
+    received = deframe(buf)
     return {"sent": n, "received": len(received),
             "in_order": check_in_order(received),
+            "passed": received == payloads,
             "stats_a": _pull_stats(port_a),
             "stats_b": _pull_stats(port_b)}

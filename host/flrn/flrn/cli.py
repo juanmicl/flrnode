@@ -127,16 +127,18 @@ def main(argv=None) -> int:
             if args.json:
                 print(json.dumps(r))
             else:
-                verdict = "PASS" if r["in_order"] else "FAIL"
-                print(f"sent {r['sent']}  received {r['received']}  "
-                      f"in-order: {verdict}")
+                verdict = "PASS" if r["passed"] else "FAIL"
+                print(f"sent {r['sent']}  "
+                      f"received {r['received']}/{r['sent']}  "
+                      f"in-order: {'yes' if r['in_order'] else 'no'}  "
+                      f"link: {verdict}")
                 print(f"stats A tx_retries={r['stats_a']['tx_retries']} "
                       f"nak={r['stats_a']['nak_sent']} "
                       f"ack={r['stats_a']['ack_sent']}")
                 print(f"stats B rx_dups={r['stats_b']['rx_dups']} "
                       f"rx_stale={r['stats_b']['rx_stale']} "
                       f"rx_delivered={r['stats_b']['rx_delivered']}")
-            return EXIT_OK if r["in_order"] else EXIT_FAIL
+            return EXIT_OK if r["passed"] else EXIT_FAIL
         elif args.cmd == "doctor":
             rows = run_doctor(args.config_dir)
             if args.json:
@@ -173,9 +175,9 @@ def main(argv=None) -> int:
 
 
 def _frame_count(text: str) -> int:
-    """argparse type for `test -n`: 1..255. The in-order witness is the
-    seed byte i & 0xFF — a higher count wraps seeds and forces false
-    FAIL verdicts."""
+    """argparse type for `test -n`: 1..255. The seed byte is i & 0xFF —
+    a higher count repeats payloads, so a loss hidden by its twin's
+    duplicate would go undetected."""
     try:
         n = int(text)
     except ValueError:

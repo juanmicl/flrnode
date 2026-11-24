@@ -112,8 +112,9 @@ def test_config_set_all_bridges_needs_no_port(monkeypatch):
 
 
 def test_cli_test_n_above_255_rejected():
-    """-n > 255 wraps the i & 0xFF seed byte and forces false FAIL
-    verdicts — argparse rejects it cleanly (exit 2, no ports opened)."""
+    """-n > 255 repeats payloads (seed byte i & 0xFF), so a loss could hide
+    behind its twin's duplicate — argparse rejects it cleanly (exit 2,
+    no ports opened)."""
     from flrn.cli import main
     with pytest.raises(SystemExit) as e:
         main(["test", "/dev/a", "/dev/b", "-n", "300"])
