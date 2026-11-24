@@ -234,3 +234,27 @@ hardware):
   >=100 us since last radio op (first suspect if phantom lbt_giveup
   appears at bench). STOP stands: the human runs TEST-CHECKLIST M4
   steps 0-4.
+- 2026-11-24 (M4 bench, board A only; agent-run on real hardware at
+  the owner's request, owner present, one USB-C cable): hardware
+  finding — the bench T3S3 carries a 4 MB flash chip, and the 8 MB
+  image (board JSON default) boot-looped: "Detected size(4096k)
+  smaller than the size in the binary image header(8192k)" →
+  `assert failed: do_core_init`. Fixed in platformio.ini: the t3s3
+  envs now interpolate `flash_size = 4MB` + `default.csv` (4 MB
+  images also boot on 8 MB boards). Note: the envs inherit only the
+  `${t3s3.*}` keys they name — an override written in the base section
+  alone was silently ignored on the first attempt. Step 1 PASS:
+  ponger boots `{"t":"boot","fw":"m1","tp":"flrc"}` plus the role
+  line, no radio error. Step 3, single-board portion: bridge boots
+  `{"t":"boot","fw":"m3","mode":"bridge","tp":"flrc","freq":2440,
+  "rate":260,"sid":62004,"warn":"flrc"}`; flrn over native USB CDC
+  works with explicit ports — 18-key stats table (all zero at idle,
+  lbt_giveup 0, no phantom), config get rate/freq/tx_power (default
+  tx_power 12 on a clean FLRC boot), set rate 520 → survives a real
+  hardware reset (boot line rate 520, same sid) → restored 260;
+  tx_power 30 clamps to 12; rate 9999 rejected `bad_value` with state
+  intact. DTR/RTS reset does reboot this CDC board and the same
+  handle keeps reading. No radio TX happened in this session (no
+  peer; `FlrcTransport::send()` is the only TX path). Still pending:
+  board B sanity, step 2 ping-pong, the pair half of step 3 and
+  step 4 (second USB-C data cable or a battery).
