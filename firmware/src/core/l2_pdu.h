@@ -13,6 +13,10 @@ enum L2Ftype : uint8_t {
 };
 constexpr uint16_t L2_SEQ_SENTINEL = 0;
 constexpr uint8_t L2_FLAG_RETRY = 0x01;  // DATA-FRAG retransmission mark
+// The only padded form: ACK and empty NAK zero-padded to 6 bytes, for
+// transports that cannot deliver the 4-byte PDU (FLRC minimum frame).
+// The sender pads (ArqSession); l2Decode accepts both forms.
+constexpr size_t L2_PADDED_LEN = 6;
 
 struct L2Pdu {
   uint8_t ver = L2_VER;
@@ -43,7 +47,9 @@ size_t l2EncodeNak(const uint16_t* seqs, const uint8_t* masks, size_t entries,
 // Context: any. Blocking: O(1). Failure: false when len < 4, ver != 1
 // (ftype > 3 is unreachable by construction — 2-bit field), DATA-FRAG
 // with cnt == 0 / idx >= cnt / seq == 0, ACK with trailing bytes, or
-// NAK payload not 3*k with k <= 4.
+// NAK payload not 3*k with k <= 4. The padded forms (ACK and empty NAK
+// at L2_PADDED_LEN, zero tail) are accepted on equal terms with the
+// 4-byte ones and decode to n == 0.
 bool l2Decode(const uint8_t* in, size_t len, L2Pdu* h,
               const uint8_t** payload, size_t* n);
 

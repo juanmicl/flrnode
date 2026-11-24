@@ -58,6 +58,9 @@ bool l2Decode(const uint8_t* in, size_t len, L2Pdu* h,
   h->fragCnt = (uint8_t)(in[3] & 0x0F);
   const size_t plen = len - 4;
   if (h->ver != L2_VER) return false;
+  // Padded ACK / empty NAK: two zero bytes after the header. Any other
+  // trailing byte is malformed like everywhere else in this decoder.
+  const bool padded = len == L2_PADDED_LEN && in[4] == 0 && in[5] == 0;
   *payload = in + 4;
   *n = plen;
   switch (h->ftype) {
@@ -65,9 +68,11 @@ bool l2Decode(const uint8_t* in, size_t len, L2Pdu* h,
       return h->fragCnt != 0 && h->fragIdx < h->fragCnt &&
              h->seq != L2_SEQ_SENTINEL;
     case L2_ACK:
-      return plen == 0;
+      if (padded) *n = 0;  // the padding is not payload
+      return plen == 0 || padded;
     case L2_NAK:
-      return (plen % 3) == 0 && (plen / 3) <= 4;
+      if (padded) *n = 0;
+      return padded || ((plen % 3) == 0 && (plen / 3) <= 4);
     case L2_CTRL:
       return true;  // parsed; the ARQ handler drops it (M2 has none)
   }

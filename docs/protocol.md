@@ -120,7 +120,8 @@ Offset  Size  Field
   Sequence 0 is never used (sentinel, §5.4).
 - `frag_idx`: 0…14; `frag_cnt`: 1…15 (frag_cnt==0 invalid → drop).
   frag_idx MUST be < frag_cnt. All fragments of one SEQ carry the same
-  frag_cnt. Last fragment may be short; others MUST be exactly MTU-4.
+  frag_cnt. Last fragment may be short; others MUST be exactly MTU-4
+  (one exception: rule 6 of §6).
 
 MTU per transport (payload budget = MTU − 4 B header):
 ESP-NOW: MTU 250 → 246 B/frag. FLRC: MTU 127 → 123 B/frag.
@@ -173,6 +174,12 @@ contiguous 1-bit.
 Receiver sends ACK when: a frame completes reassembly, or upon receiving a
 duplicate fragment (idempotent re-ACK). No delayed-ACK, no piggybacking in v1.
 
+Padded form (transports with a minimum frame length, §7.2): where L1
+cannot deliver a 4-byte frame the ACK is sent as `B0 SEQ B3 00 00` (6 B,
+`L2_PADDED_LEN`). Receivers MUST accept both forms as the same PDU; the
+two trailing bytes MUST be zero, anything else is malformed and dropped
+like any other PDU.
+
 ### 5.3 NAK PDU (ftype=2)
 
 Sent immediately when receiver detects a gap: fragment with frag_idx > 0
@@ -185,6 +192,11 @@ PAYLOAD (3 bytes per entry, up to 4 entries):
 
 Sender responds by retransmitting listed fragments (bypassing timers,
 respecting RETRY flag).
+
+The empty NAK (no entries, sent on window overflow, §5.4) has the same
+padded form on minimum-frame-length transports: `B0 00 00 00 00 00`,
+accepted on equal terms with the 4-byte form, non-zero trailing bytes
+malformed. A NAK with entries (7/10/13/16 B) is never padded.
 
 ### 5.4 Receiver state (per peer)
 
@@ -227,6 +239,21 @@ no integrity check exists at this layer). Airtime (ms) counted at L1.
    the skip; only aged partial slots are discarded.
    This bounds head-of-line stalls caused by sender-DROPPED frames: a
    permanent gap cannot wedge the window beyond T_slot_gc.
+6. Minimum frame length (FLRC, §7.2). Where L1 cannot deliver a PDU
+   shorter than MIN_FRAME (6 B), two L3 shapes would put an undeliverable
+   PDU on air. Both are handled by the sender; the receiver needs no
+   change.
+   - **Single fragment below MIN_FRAME** (4 + L < MIN_FRAME; on FLRC a
+     1-byte L3 frame): it cannot be split further, so the sender MUST
+     reject it like an oversize frame (`tx_too_big++`).
+   - **1-byte last fragment** (L mod (MTU-4) = 1, a 5-byte PDU): for that
+     frame only, the payload budget of rules 1-2 is one byte smaller, so
+     every non-last fragment carries MTU-5 bytes. FLRC (MTU 127):
+     124 = 122 + 2, 247 = 122 + 122 + 3, 370 = 122 + 122 + 122 + 4,
+     493 = 122 + 122 + 122 + 122 + 5. Retransmissions reuse the same
+     budget, so the reassembler keeps learning the fragment size from
+     any non-last fragment (§5.4).
+   Transports without a minimum (ESP-NOW) keep rules 1-2 unchanged.
 
 Memory budget (per peer): 8 slots × (15/15 used worst case 512 B + 32 B
 meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
@@ -270,6 +297,13 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   full FIFO; sendFragment_ ignores the refusal BY DESIGN (§5: the retry
   ladder owns recovery — same semantics as an espnow driver-queue
   refusal).
+- Minimum frame length **6 B** (bench, two T3S3, 2026-11-24): the SX1280
+  raises RX_DONE with the right length for an FLRC payload shorter than
+  6 bytes (one FLRC block) but never writes it into the data buffer, so
+  such frames are lost silently. The transport reports it
+  (`minFrameLen()` = 6); L2 pads the ACK and the empty NAK to 6 B
+  (§5.2, §5.3) and reshapes fragmentation (§6). ESP-NOW reports no
+  minimum and its on-air bytes are unchanged.
 - LBT before every TX: instant RSSI with the chip in RX (CAD does not
   exist in FLRC); above **−66 dBm** (ETSI-derived at 12.5 dBm EIRP,
   docs/compliance.md) → backoff 1-15 random slots × 1 ms; give up after
@@ -393,6 +427,9 @@ commands.
 | P-18| CTRL roundtrip all cmds                                | schema-conformant replies |
 | P-19| Reset mid-burst                                        | resync ≤ 1 frame loss |
 | P-20| 2 h soak with stats_period 5 s                        | no drift/leak (heap delta < 512 B) |
+| P-21| ACK / empty NAK on a transport with MIN_FRAME 6 B       | sent as the 6-byte padded form (zero tail); both forms accepted; non-zero trailing bytes dropped |
+| P-22| L3 lengths 124/247/370/493 B on FLRC (MTU 127)          | budget 122 B for that frame, every PDU ≥ 6 B, delivered byte-exact (also after a lost tail) |
+| P-23| 1-byte L3 frame on a transport with MIN_FRAME 6 B       | rejected, `tx_too_big++`; delivered where there is no minimum |
 
 ---
 
@@ -465,6 +502,8 @@ print("golden vectors written")
 | T_slot_gc      | 5 s      | receiver slot GC               |
 | MTU (ESP-NOW)  | 250 B    | 246 B payload/frag             |
 | MTU (FLRC)     | 127 B    | 123 B payload/frag             |
+| MIN_FRAME FLRC | 6 B      | shorter frames lost on air (§6) |
+| L2_PADDED_LEN  | 6 B      | padded ACK / empty NAK (§5.2, §5.3) |
 | PEERS_MAX      | 8        | LRU                            |
 | SEQ_SENTINEL   | 0        | never used                     |
 

@@ -9,6 +9,12 @@ class MockTransport : public flr::Transport {
  public:
   void wire(MockTransport* peer) { peer_ = peer; }
   void setDropEvery(size_t n) { dropEvery_ = n; }  // 0 = deliver all
+  // Set the minimum like Transport::minFrameLen(). Context: tests.
+  // Blocking: never. Failure: none. Non-zero makes the mock honest: a
+  // frame below it is sent fine but never reaches the peer's ring, which
+  // is what the SX1280 does with a sub-6-byte FLRC payload.
+  void setMinFrameLen(uint8_t m) { minFrameLen_ = m; }
+  uint8_t minFrameLen() const override { return minFrameLen_; }
 
   bool begin() override { return peer_ != nullptr; }
 
@@ -20,6 +26,7 @@ class MockTransport : public flr::Transport {
       return true;
     }
     ++stats_.txOk;
+    if (minFrameLen_ != 0 && len < minFrameLen_) return true;  // lost on air
     return peer_->ring_.push(data, (uint16_t)len, -60);
   }
 
@@ -54,4 +61,5 @@ class MockTransport : public flr::Transport {
   void* ctx_ = nullptr;
   size_t dropEvery_ = 0;
   size_t sentCount_ = 0;
+  uint8_t minFrameLen_ = 0;
 };

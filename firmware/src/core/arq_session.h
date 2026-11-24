@@ -27,7 +27,8 @@ class ArqSession {
   // Call BEFORE begin(). Context: setup. Blocking: never. Failure: none —
   // values outside [4, kMtuMaxPayload] snap to the nearest bound.
   void setMtuPayload(size_t m);
-  // Queue one L3 frame (<= 512 B). Oversize: false + txTooBig++.
+  // Queue one L3 frame (<= 512 B). Oversize, or a single fragment below
+  // the transport's minimum frame: false + txTooBig++.
   // Window full: parks in the 4-frame backlog (drained in tick).
   // Backlog full: false + txWindowOverflow++ (never silent).
   // Context: loop. Blocking: one fragmentation burst + sends.
@@ -75,6 +76,11 @@ class ArqSession {
   // window top (lastCum_ + W, section 5.1). Modular: handles SEQ wrap.
   // Context: loop/pump. Blocking: never. Failure: none.
   bool seqWouldOverflow_() const;
+  // Per-fragment payload budget for an L3 frame of len bytes: one byte
+  // below mtuPayload_ when the last fragment would otherwise be a single
+  // byte on a transport with a minimum frame (section 6).
+  // Context: loop/pump. Blocking: never. Failure: none.
+  size_t fragBudget_(size_t len) const;
   bool enqueueWindow_(const uint8_t* frame, size_t len, uint32_t nowMs,
                       TxFrame* f);
   void sendFragment_(TxFrame& f, uint8_t idx, bool retry, uint32_t nowMs);

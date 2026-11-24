@@ -56,6 +56,16 @@ void ArqSession::setMtuPayload(size_t m) {
   mtuPayload_ = m;
 }
 
+size_t ArqSession::fragBudget_(size_t len) const {
+  // Section 6: a 1-byte last fragment is a 5-byte PDU, lost on air on a
+  // transport with a minimum frame length (FLRC) — carry one byte less
+  // in every non-last fragment of that frame instead.
+  // shortcut: a payload budget under 24 B can leave a 1-byte tail again,
+  // no tier uses one (FLRC 123, ESP-NOW 246).
+  return (t_->minFrameLen() > 4 && len % mtuPayload_ == 1) ? mtuPayload_ - 1
+                                                           : mtuPayload_;
+}
+
 void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
                                uint32_t nowMs) {
   L2Pdu h{};
@@ -65,8 +75,9 @@ void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
   h.fragIdx = idx;
   h.fragCnt = f.cnt;
   uint8_t wire[4 + kMtuMaxPayload];
-  const size_t off = (size_t)idx * mtuPayload_;
-  const size_t n = (off + mtuPayload_ > f.len) ? (f.len - off) : mtuPayload_;
+  const size_t m = fragBudget_(f.len);
+  const size_t off = (size_t)idx * m;
+  const size_t n = (off + m > f.len) ? (f.len - off) : m;
   const size_t wlen = l2Encode(h, f.frame + off, n, wire, sizeof(wire));
   if (wlen) t_->send(wire, wlen);
   f.lastSendMs[idx] = nowMs;
@@ -112,7 +123,7 @@ bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
   f->seq = allocSeq_();
   f->cnt = fragSplit(f->frame, len,
                      [](void*, uint8_t, uint8_t, const uint8_t*, size_t) {},
-                     nullptr, mtuPayload_);
+                     nullptr, fragBudget_(len));
   f->covered = 0;
   memset(f->retries, 0, sizeof(f->retries));
   f->allocOrder = ++allocCounter_;
@@ -123,6 +134,13 @@ bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
 
 bool ArqSession::tx(const uint8_t* frame, size_t len, uint32_t nowMs) {
   if (len == 0 || len > L3_MAX || frame == nullptr) {
+    ++stats_.txTooBig;
+    return false;
+  }
+  // One fragment below the transport's minimum frame never arrives (the
+  // chip drops it silently) and cannot be split further: refuse here
+  // instead of burning the retry ladder on it (section 6).
+  if (4 + len < t_->minFrameLen() && len <= fragBudget_(len)) {
     ++stats_.txTooBig;
     return false;
   }
@@ -278,17 +296,21 @@ void ArqSession::onTransportSendFailed(uint32_t nowMs) {
 
 void ArqSession::emitAck_() {
   const RxReport rep = reasm_.report();
-  uint8_t wire[4];
+  uint8_t wire[L2_PADDED_LEN] = {0};
   const size_t n = l2EncodeAck(reasm_.rcvCum(), rep.ackBitmap, wire,
                                sizeof(wire));
-  if (n && t_->send(wire, n)) ++stats_.ackSent;
+  // Below the transport's minimum frame: the zero-padded form (5.2).
+  const size_t wlen = (n && t_->minFrameLen() > n) ? L2_PADDED_LEN : n;
+  if (wlen && t_->send(wire, wlen)) ++stats_.ackSent;
 }
 
 void ArqSession::emitNak_(const RxReport& rep) {
-  uint8_t wire[16];
+  uint8_t wire[16] = {0};
   const size_t n = l2EncodeNak(rep.nakSeqs, rep.nakMasks, rep.nakCount,
                                wire, sizeof(wire));
-  if (n && t_->send(wire, n)) ++stats_.nakSent;
+  // Same for the empty NAK (5.3); a NAK with entries is 7 B and up.
+  const size_t wlen = (n && t_->minFrameLen() > n) ? L2_PADDED_LEN : n;
+  if (wlen && t_->send(wire, wlen)) ++stats_.nakSent;
 }
 
 }  // namespace flr
