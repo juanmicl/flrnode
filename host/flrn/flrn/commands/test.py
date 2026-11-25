@@ -83,6 +83,11 @@ def run_link_test(port_a: str, port_b: str, n: int = 50,
                 la._ser.write(frame(payloads[sent]))
                 sent += 1
             la._ser.flush()
+            # The sender's own output (boot and stats lines) is drained,
+            # not parsed: an unread port back-pressures the bridge.
+            stale = getattr(la._ser, "in_waiting", 0)
+            if stale:
+                la._ser.read(stale)
             avail = getattr(lb._ser, "in_waiting", 0)
             chunk = lb._ser.read(avail if avail else 1)
             if chunk:
