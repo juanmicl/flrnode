@@ -76,6 +76,13 @@ class FlrcTransport : public Transport {
   // stores no shorter FLRC payload; the L2 sender pads to it).
   // Context: any. Blocking: never. Failure: none.
   uint8_t minFrameLen() const override { return kFlrcMinFrame; }
+  // Sender pacing (Transport contract, read by ArqSession): one frame
+  // in transit at a time, and 3 ms after an ACK or NAK from the peer.
+  // Context: any. Blocking: never. Failure: none.
+  uint8_t maxInFlight() const override { return kFlrcMaxInFlight; }
+  uint32_t peerTurnaroundMs() const override {
+    return kFlrcPeerTurnaroundMs;
+  }
   // Returns-and-clears a pending RADIO send failure (startTransmit
   // error). LBT give-up never sets this. Context: loop. Blocking:
   // never. Bridge consumes it as retry #1 (protocol.md 7.1).
@@ -139,6 +146,7 @@ class FlrcTransport : public Transport {
   const char* initStage_ = "";
   bool syncRepaired_ = false;
   RngFn rng_ = nullptr;
+  uint32_t airtimeUs_ = 0;  // TX airtime summed in us (reported in ms)
 };
 
 }  // namespace flr

@@ -49,6 +49,17 @@ class Transport {
   // the L2 sender pads or reshapes its PDUs below it. Context: any.
   // Blocking: never. Failure: none.
   virtual uint8_t minFrameLen() const { return 0; }
+  // Frames whose fragments may be handed to the transport at the same
+  // time. Default 8 (the ARQ window): the sender may pipeline. A
+  // transport with a small radio queue and slow PDUs declares fewer
+  // (FLRC: 1), so a queued fragment is never older than the ARQ retry
+  // timer when it reaches the air. Context: any. Blocking: never.
+  // Failure: none.
+  virtual uint8_t maxInFlight() const { return 8; }
+  // After the peer transmitted to us (an ACK or NAK we received) it is
+  // deaf this long; new transmissions wait. Default 0 (no wait).
+  // Context: any. Blocking: never. Failure: none.
+  virtual uint32_t peerTurnaroundMs() const { return 0; }
 };
 
 }  // namespace flr

@@ -5,8 +5,8 @@
 namespace flr {
 
 // FLRC radio policy constants (M4 spec decisions 3-7). docs/compliance.md
-// is the normative RF companion: any change here lands in the same commit
-// there (frozen Block 2 rule).
+// is the normative RF companion: any change here is recorded there in the
+// same change set (frozen Block 2 rule).
 constexpr int16_t kLbtThresholdDbm = -66;  // ETSI-derived @ 12.5 dBm EIRP
 constexpr uint8_t kLbtMaxAttempts = 8;
 constexpr uint32_t kLbtSlotMs = 1;         // backoff = 1-15 slots
@@ -20,18 +20,36 @@ constexpr uint8_t kFlrcMinFrame = 6;
 constexpr uint8_t kFlrcMaxPower = 12;      // dBm conducted; RadioLib API is
                                            // integer-only, chip max 13
 constexpr uint16_t kFlrcFreqDefault = 2440;
-// Preamble length in bits (FLRC allows 4..32). 16 lost ~1% of the
-// packets a receiver got right after an RX restart (bench 2026-11-24,
-// ping-pong: 8-15 lost per 1000 with 16, 0 with 32): a freshly started
-// receiver needs more than ~60 us to acquire the carrier. Costs 16 bits
-// of airtime per frame.
+// Preamble length in bits (FLRC allows 4..32). With 16 bits a receiver
+// that had just been re-armed lost about 1% of the packets (bench
+// 2026-11-24, ping-pong, 1000 pings per run: 8-15 pongs lost with 16,
+// 0 and 7 with 32). Cause not established: a freshly started receiver
+// needing time to acquire is the suspect. Costs 16 bits of airtime per
+// frame.
 constexpr uint16_t kFlrcPreambleBits = 32;
-// Turnaround hold: after a TX the far end needs ~2-2.5 ms before it
-// listens again, so the next TX waits this long after TX_DONE is
-// serviced. Bench 2026-11-24/25 (bridge, 260 kbps, 46 fragment
-// transitions): no hold -> 26 tx retries, 8 NAK rounds; a 1 ms hold ->
-// 0 and 0. 2 ms for margin. Costs ~1 ms per fragment per ms of hold.
+// Turnaround hold: the next TX waits this long after TX_DONE is
+// serviced. Its job is the gap between two fragments of ONE frame: the
+// far end is still reading the packet and re-arming its RX (about
+// 2-2.5 ms of RadioLib SPI work in loop context). Bench 2026-11-24/25
+// (bridge, 260 kbps, 21 multi-fragment frames one at a time, 46
+// fragment transitions): no hold -> 26 tx retries and 8 NAK rounds,
+// 1 ms and 2 ms -> 0 and 0. Frame boundaries are NOT covered by it:
+// the receiver is deaf again right after it transmits its ACK, and two
+// 100 B frames written back-to-back collided in 27 of 40 pairs at
+// 2 ms (none from 4 ms). The ARQ paces those (kFlrcMaxInFlight,
+// kFlrcPeerTurnaroundMs): it can see frame boundaries. Costs about
+// 1 ms per fragment per ms of hold.
 constexpr uint32_t kFlrcTurnaroundMs = 2;
+
+// Sender pacing (ArqSession reads both through Transport). The radio
+// queue holds 8 PDUs and one takes 8-13 ms on air, while the ARQ retry
+// timer (60 ms) counts from queueing: with 8 frames handed at once the
+// bench saw 202 tx retries for 50 frames and 47 of 50 delivered; one
+// frame in transit at a time, 0 retries and 50 of 50 (2026-11-25).
+constexpr uint8_t kFlrcMaxInFlight = 1;
+// After the peer transmits its ACK or NAK it is deaf for 1.1-2 ms
+// (standby, re-arm): the next transmission waits this long.
+constexpr uint32_t kFlrcPeerTurnaroundMs = 3;
 
 // Default 4-byte sync word. Passes the §16.4 trap clean (flrcSyncValidate).
 extern const uint8_t kFlrcSyncDefault[4];  // {0x14, 0x24, 0xC5, 0xA9}
