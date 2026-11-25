@@ -63,6 +63,11 @@ void setup() {
   // burst, so anything longer than ~250 B was truncated or lost on the
   // T3S3 (bench 2026-11-24: a 400 B frame reached ARQ as 286 B).
   Serial.setRxBufferSize(2048);
+  // The TX side too (same 256 B default): a host that reads late must
+  // not stop the radio loop. The CDC driver waits up to 100 ms in a
+  // blocked Serial.write(), and periodic stats lines on an unread port
+  // stalled the sender that way (bench 2026-11-25).
+  Serial.setTxBufferSize(2048);
 #endif
   Serial.begin(921600);  // AGENTS.md SerialInterface rule (CDC nominal)
   ledInit();
