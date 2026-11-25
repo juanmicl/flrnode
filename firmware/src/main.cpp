@@ -20,8 +20,12 @@
 #endif
 #endif
 
-static void serialBytesSink(void* /*ctx*/, const uint8_t* d, size_t n) {
-  Serial.write(d, n);  // <= 256 B per tick; ~2.8 ms at 921600, in budget
+// Returns what the driver took; BridgeApp counts the rest as dropped.
+// <= 256 B per tick: HardwareSerial (ESP32 dev board) takes it all and
+// blocks ~2.8 ms at 921600; USB CDC (T3S3) queues it and waits only
+// while its TX ring is full (see setTxBufferSize in setup()).
+static size_t serialBytesSink(void* /*ctx*/, const uint8_t* d, size_t n) {
+  return Serial.write(d, n);
 }
 
 #ifdef FLR_TRANSPORT_FLRC
@@ -63,10 +67,12 @@ void setup() {
   // burst, so anything longer than ~250 B was truncated or lost on the
   // T3S3 (bench 2026-11-24: a 400 B frame reached ARQ as 286 B).
   Serial.setRxBufferSize(2048);
-  // The TX side too (same 256 B default): a host that reads late must
-  // not stop the radio loop. The CDC driver waits up to 100 ms in a
-  // blocked Serial.write(), and periodic stats lines on an unread port
-  // stalled the sender that way (bench 2026-11-25).
+  // The TX side too (same 256 B default). HWCDC::write() queues what the
+  // ring holds at once, then blocks until the host drains room for the
+  // rest: with 256 B, every output frame longer than that stalled the
+  // loop for about one USB polling interval on its second chunk, and a
+  // host reading nothing stalled it for up to 100 ms per write (bench
+  // 2026-11-25: periodic stats lines on an unread port).
   Serial.setTxBufferSize(2048);
 #endif
   Serial.begin(921600);  // AGENTS.md SerialInterface rule (CDC nominal)

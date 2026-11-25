@@ -1,6 +1,8 @@
 #include <unity.h>
 #include <string.h>
 #include "RadioLib.h"  // stub (native_flrc env: -I test/support)
+#include "core/arq_session.h"
+#include "core/l2_pdu.h"
 #include "transport/flrc_transport.h"
 
 static unsigned logCountOf(const char* name) {
@@ -121,6 +123,77 @@ static void start_transmit_error_sets_flag() {
   TEST_ASSERT_EQUAL_UINT32(1, t.stats().txRetry);  // ping-pong requeue
 }
 
+// ---- failed startTransmit(): the radio must not be left deaf ----
+
+// One startTransmit() that fails (standby() succeeded first): non-bridge
+// builds requeue the frame, and the chip itself sits in STANDBY.
+static void failedStartTx(flr::FlrcTransport& t) {
+  beginOk(t);
+  radiolib_stub::startTransmitResult = RADIOLIB_ERR_INVALID_FREQUENCY;
+  uint8_t f[6] = {9, 9, 9, 9, 9, 9};
+  TEST_ASSERT_TRUE(t.send(f, 6));
+  t.pump();  // standby -> startTransmit error
+}
+
+// standby() before startTransmit() leaves the chip in STANDBY; when
+// startTransmit() then fails, nothing else would ever put it back in RX.
+static void start_transmit_error_rearms_rx() {
+  flr::FlrcTransport t;
+  failedStartTx(t);
+  TEST_ASSERT_EQUAL_STRING("var_len_127",
+                           radiolib_stub::log[radiolib_stub::callCount - 2]);
+  TEST_ASSERT_EQUAL_STRING("start_receive",
+                           radiolib_stub::log[radiolib_stub::callCount - 1]);
+}
+
+struct RxCap {
+  uint8_t b[64];
+  size_t len = 0;
+};
+static void capCb(void* ctx, const uint8_t* d, size_t n, int16_t) {
+  auto* c = static_cast<RxCap*>(ctx);
+  if (n > sizeof(c->b)) n = sizeof(c->b);
+  memcpy(c->b, d, n);
+  c->len = n;
+}
+
+// ...and the radio really listens: the next frame arrives with its bytes.
+static void radio_listens_after_start_transmit_error() {
+  flr::FlrcTransport t;
+  RxCap cap;
+  failedStartTx(t);
+  t.onFrame(capCb, &cap);
+  radiolib_stub::startTransmitResult = RADIOLIB_ERR_NONE;  // a one-off error
+  uint8_t pkt[20];
+  for (int i = 0; i < 20; ++i) pkt[i] = (uint8_t)(i * 9 + 1);
+  radiolib_stub::injectRx(20, pkt);  // longer than the failed TX frame
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(20, cap.len);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(pkt, cap.b, 20);
+}
+
+// Airtime is summed in microseconds and only reported in milliseconds.
+// Truncated per TX, a 127-byte frame (5693 us) counted 5 ms and lost
+// 0.69 ms every time; a 6-byte ACK counted nothing at all.
+static void airtime_accumulates_in_microseconds() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t f[127];
+  memset(f, 0x5A, sizeof(f));
+  for (int i = 0; i < 2; ++i) {
+    TEST_ASSERT_TRUE(t.send(f, sizeof(f)));
+    t.pump();  // TX starts
+    radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
+    radiolib_stub::fireDio1();
+    t.pump();  // TX_DONE bookkeeping
+    if (i == 0) TEST_ASSERT_EQUAL_UINT32(5, t.stats().airtimeMs);  // 5693 us
+    radiolib_stub::nowMs += flr::kFlrcTurnaroundMs;  // hold over for the next
+  }
+  TEST_ASSERT_EQUAL_UINT32(11, t.stats().airtimeMs);  // 2 x 5693 us, not 10
+}
+
 // ---- turnaround hold (kFlrcTurnaroundMs): TX_DONE holds the NEXT TX ----
 
 // One TX with its TX_DONE serviced at stub clock doneAt, the next frame
@@ -190,12 +263,12 @@ static void tx_hold_keeps_lbt_budget() {
   t.pump();  // first TX starts (nowMs 0)
   radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
   radiolib_stub::fireDio1();
-  t.pump();  // services TX_DONE (nowMs 0): hold until 2
+  t.pump();  // services TX_DONE (nowMs 0): hold until kFlrcTurnaroundMs
   radiolib_stub::instantRssi = -50;  // channel busy by the time we may send
-  radiolib_stub::nowMs = 1;
+  radiolib_stub::nowMs = flr::kFlrcTurnaroundMs - 1;
   t.pump();  // held: no LBT probe on a busy channel
   TEST_ASSERT_EQUAL_UINT32(1, logCountOf("start_transmit"));
-  radiolib_stub::nowMs = 2;
+  radiolib_stub::nowMs = flr::kFlrcTurnaroundMs;
   t.pump();  // hold over -> attempt 0: Backoff (rng 0 -> 1 ms)
   TEST_ASSERT_EQUAL_UINT32(1, logCountOf("start_transmit"));
   TEST_ASSERT_EQUAL_UINT32(0, t.stats().lbtGiveup);
@@ -242,6 +315,56 @@ static void rx_does_not_hold_tx() {
   TEST_ASSERT_EQUAL_UINT8(0xA5, radiolib_stub::txBuf[0]);
 }
 
+// ---- pins: behaviour that is right today and must stay that way ----
+
+// A DIO1 edge latched with no IRQ flag set, while a TX is in flight, is
+// a no-op: no RadioLib call beyond the status read, the TX stays in
+// flight and its bookkeeping runs exactly once, on the real TX_DONE.
+static void no_flag_latch_is_a_noop() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t f[127];
+  memset(f, 0x5A, sizeof(f));
+  TEST_ASSERT_TRUE(t.send(f, sizeof(f)));
+  TEST_ASSERT_TRUE(t.send(f, sizeof(f)));
+  t.pump();  // TX 1 starts
+  const unsigned before = radiolib_stub::callCount;
+  radiolib_stub::irqFlags = 0;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(before, radiolib_stub::callCount);  // nothing
+  TEST_ASSERT_EQUAL_UINT32(1, logCountOf("start_transmit"));   // in flight
+  TEST_ASSERT_EQUAL_UINT32(0, t.stats().airtimeMs);            // not booked
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(5, t.stats().airtimeMs);  // booked once: 5693 us
+}
+
+// ArqSession pads the 4-byte ACK to L2_PADDED_LEN whenever the transport
+// wants more than 4 bytes (protocol.md 5.2). That only holds while
+// L2_PADDED_LEN >= minFrameLen(). The two live in different headers: if
+// kFlrcMinFrame grew past 6, every ACK would be padded and then refused
+// by send() — silently, since the return value is ignored.
+static void padded_ack_clears_flrc_min_frame() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(t.minFrameLen(), flr::L2_PADDED_LEN);
+  flr::ArqSession s;
+  s.begin(&t, 0);
+  flr::L2Pdu h{};  // one-fragment DATA frame
+  h.ftype = flr::L2_DATA_FRAG;
+  h.seq = 1;
+  h.fragCnt = 1;
+  const uint8_t pl[8] = {0};
+  uint8_t pdu[16];
+  const size_t n = flr::l2Encode(h, pl, sizeof(pl), pdu, sizeof(pdu));
+  TEST_ASSERT_TRUE(n > 0);
+  s.onPdu(pdu, n, 0);  // slot completes -> ACK
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().ackSent);  // send() took it
+  TEST_ASSERT_EQUAL_UINT32(1, t.stats().txOk);     // 6 bytes, in the FIFO
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(flrc_send_128_rejected);
@@ -250,10 +373,15 @@ int main() {
   RUN_TEST(flrc_tx_burst_order);
   RUN_TEST(flrc_lbt_giveup_keeps_frame);
   RUN_TEST(start_transmit_error_sets_flag);
+  RUN_TEST(start_transmit_error_rearms_rx);
+  RUN_TEST(radio_listens_after_start_transmit_error);
+  RUN_TEST(airtime_accumulates_in_microseconds);
   RUN_TEST(tx_hold_after_tx_done);
   RUN_TEST(tx_hold_across_millis_wrap);
   RUN_TEST(first_tx_not_delayed);
   RUN_TEST(tx_hold_keeps_lbt_budget);
   RUN_TEST(rx_does_not_hold_tx);
+  RUN_TEST(no_flag_latch_is_a_noop);
+  RUN_TEST(padded_ack_clears_flrc_min_frame);
   return UNITY_END();
 }

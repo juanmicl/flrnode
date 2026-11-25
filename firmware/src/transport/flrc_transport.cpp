@@ -138,8 +138,9 @@ void FlrcTransport::pump() {
       // branch is bookkeeping only.
       // Airtime accounting: RadioLib getTimeOnAir() is LoRa-only, so
       // our own §7.3.2 math is the authority (CR is pinned to 3/4).
-      stats_.airtimeMs +=
-          flrcAirtimeUs(flrcRateToBr(rateKbps_), 3, txHead_.len) / 1000;
+      // Summed in us: cut to ms per TX, an ACK counted as nothing.
+      airtimeUs_ += flrcAirtimeUs(flrcRateToBr(rateKbps_), 3, txHead_.len);
+      stats_.airtimeMs = airtimeUs_ / 1000;
       txHeadValid_ = false;
       lbtAttempt_ = 0;
       completed = true;  // one radio transaction per pump tick
@@ -187,6 +188,10 @@ void FlrcTransport::pump() {
           txHeadValid_ = false;
           lbtAttempt_ = 0;
           lbtRetryAtMs_ = 0;
+          // standby() above took the chip out of RX and this TX will not
+          // bring it back: re-arm, or the radio stays deaf until a later
+          // TX succeeds (no RX can re-arm it meanwhile).
+          armRx_();
         } else {
           txInFlight_ = true;
 #if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
@@ -275,7 +280,10 @@ void FlrcTransport::serviceIrq_() {
   const size_t len = radio_.getPacketLength(true);
   if (!bad) {
     uint8_t buf[kFlrcMtu];
-    if (len > 0 && len <= kFlrcMtu) {
+    // Under kFlrcMinFrame the chip raises RX_DONE with the right length
+    // but stores nothing (bench 2026-11-24): stale buffer bytes, so the
+    // frame is dropped like a corrupt one, unread and uncounted.
+    if (len >= kFlrcMinFrame && len <= kFlrcMtu) {
       traceRl("readData", radio_.readData(buf, len));
 #if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
       {  // bench tracing (build flag): every PDU delivered to the ring

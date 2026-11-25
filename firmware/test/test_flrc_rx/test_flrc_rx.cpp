@@ -89,15 +89,41 @@ static void rx_header_error_dropped() {
   rxDropCase(RADIOLIB_SX128X_IRQ_HEADER_ERROR);
 }
 
+// The chip never stores a payload shorter than kFlrcMinFrame: it still
+// raises RX_DONE with the right length, but the data buffer is unchanged
+// (bench 2026-11-24). Nothing of it is real, so it is dropped like a
+// corrupt frame: not read, not delivered, not counted.
+static void rxShortDroppedCase(size_t len) {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t pkt[8] = {7, 7, 7, 7, 7, 7, 7, 7};
+  radiolib_stub::injectRx(len, pkt);
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;  // a good IRQ alone
+  const unsigned before = radiolib_stub::callCount;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(0, g_len);         // never reaches the callback
+  TEST_ASSERT_EQUAL_UINT32(0, t.stats().rx);  // not counted
+  // Not read (there is nothing to read), only re-armed.
+  TEST_ASSERT_EQUAL_UINT32(before + 3, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("start_receive",
+                           radiolib_stub::log[radiolib_stub::callCount - 1]);
+}
+
+static void rx_shorter_than_min_frame_dropped() {
+  rxShortDroppedCase(4);
+  rxShortDroppedCase(flr::kFlrcMinFrame - 1);  // the boundary just below
+}
+
 // One latch, one serviced packet: as long as pump() runs once per DIO1
 // edge nothing piles up in the ring (9 packets -> 9 delivered, no
 // overflow). The ISR itself never touches the ring any more.
 static void rx_no_loss_at_pump_cadence() {
   flr::FlrcTransport t;
   beginOk(t);
-  uint8_t pkt[4] = {7, 7, 7, 7};
+  uint8_t pkt[flr::kFlrcMinFrame] = {7, 7, 7, 7, 7, 7};  // a storable frame
   for (int i = 0; i < 9; ++i) {
-    radiolib_stub::injectRx(4, pkt);
+    radiolib_stub::injectRx(sizeof(pkt), pkt);
     radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
     radiolib_stub::fireDio1();
     t.pump();
@@ -113,8 +139,8 @@ static void rx_no_loss_at_pump_cadence() {
 static void rx_latch_coalesces_until_serviced() {
   flr::FlrcTransport t;
   beginOk(t);
-  uint8_t pkt[4] = {7, 7, 7, 7};
-  radiolib_stub::injectRx(4, pkt);
+  uint8_t pkt[flr::kFlrcMinFrame] = {7, 7, 7, 7, 7, 7};  // a storable frame
+  radiolib_stub::injectRx(sizeof(pkt), pkt);
   radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
   radiolib_stub::fireDio1();
   radiolib_stub::fireDio1();
@@ -248,6 +274,7 @@ int main() {
   RUN_TEST(rx_good_frame);
   RUN_TEST(rx_crc_error_dropped);
   RUN_TEST(rx_header_error_dropped);
+  RUN_TEST(rx_shorter_than_min_frame_dropped);
   RUN_TEST(rx_no_loss_at_pump_cadence);
   RUN_TEST(rx_latch_coalesces_until_serviced);
   RUN_TEST(rx_longer_than_last_tx_delivered);

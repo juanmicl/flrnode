@@ -324,7 +324,9 @@ void BridgeApp::tick(uint32_t nowMs) {
       chunk[n++] = oring_[oTail_];
       oTail_ = (oTail_ + 1) % sizeof(oring_);
     }
-    sink_(sinkCtx_, chunk, n);
+    // A short write is gone for good (not put back): count it, never
+    // lose it in silence.
+    oDropped_ += n - sink_(sinkCtx_, chunk, n);
   }
 }
 

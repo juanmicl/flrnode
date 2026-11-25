@@ -8,14 +8,15 @@
 
 namespace flr {
 
-using ByteSink = void (*)(void*, const uint8_t*, size_t);
+using ByteSink = size_t (*)(void*, const uint8_t*, size_t);
 
 // Serial HDLC <-> L2 <-> radio bridge (M2). Serial bytes in via
 // onSerialByte; framed serial bytes out via the injected sink, at most
 // 256 B per tick (remaining bytes park in a static output ring sized
 // for one worst-case wire frame plus headroom — a full ring means the
 // host stopped draining; dropped bytes are counted in
-// droppedOutputBytes()).
+// droppedOutputBytes()). The sink returns how many bytes it took; the
+// rest of the chunk is dropped and counted the same way.
 // The RNS wire format has NO type byte: CTRL is detected by a content
 // heuristic (payload starts with `{"` and is < 96 B); everything else
 // is DATA for the ARQ layer. CTRL is request/reply only; the bridge
@@ -32,7 +33,8 @@ class BridgeApp {
   // Context: main-loop serial poll. Blocking: never.
   void onSerialByte(uint8_t b, uint32_t nowMs);
   // Context: main loop. Polls takeSendFailed, drives session timers,
-  // emits one <=256 B chunk from the output ring.
+  // emits one <=256 B chunk from the output ring (bytes the sink does
+  // not take are dropped and counted).
   void tick(uint32_t nowMs);
   uint32_t droppedOutputBytes() const { return oDropped_; }
 

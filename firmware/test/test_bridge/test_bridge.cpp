@@ -7,9 +7,14 @@
 #include "core/hdlc.h"
 
 struct ByteCap { std::vector<uint8_t> bytes; };
-static void byteSink(void* ctx, const uint8_t* d, size_t n) {
+// Below n this makes every sink take a partial chunk, like a serial
+// driver whose TX ring is nearly full (test_short_sink_write_counted...).
+static size_t g_sinkCap = SIZE_MAX;
+static size_t byteSink(void* ctx, const uint8_t* d, size_t n) {
   auto* c = static_cast<ByteCap*>(ctx);
-  c->bytes.insert(c->bytes.end(), d, d + n);
+  const size_t take = n < g_sinkCap ? n : g_sinkCap;
+  c->bytes.insert(c->bytes.end(), d, d + take);
+  return take;
 }
 
 struct Node {
@@ -515,6 +520,24 @@ static void test_bridge_mtu_ctor_123() {
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)maxLen);
 }
 
+// ---- short serial writes: counted, never silent ----
+
+// A sink that takes only part of a chunk (a serial driver whose TX ring
+// is nearly full): what it did not take is gone — the bridge does not
+// put it back — so it has to be counted.
+static void test_short_sink_write_counted_as_dropped() {
+  Pair p; p.init();
+  static uint8_t f[flr::L3_MAX];
+  feedHdlc(p, f, sizeof(f));  // ~514 B of wire frame reach B's output ring
+  p.step(1);                  // crossing + reassembly + delivery
+  g_sinkCap = 100;            // B's driver takes 100 of the 256 offered
+  const size_t b0 = p.b.out.bytes.size();
+  p.step(2);                  // first drain tick
+  g_sinkCap = SIZE_MAX;
+  TEST_ASSERT_EQUAL_UINT32(100, (uint32_t)(p.b.out.bytes.size() - b0));
+  TEST_ASSERT_EQUAL_UINT32(156, p.b.app.droppedOutputBytes());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_data_crosses_end_to_end);
@@ -545,5 +568,6 @@ int main() {
   RUN_TEST(test_sender_id_get_read_only);
   RUN_TEST(test_tx_power_clamped_to_caps);
   RUN_TEST(test_bridge_mtu_ctor_123);
+  RUN_TEST(test_short_sink_write_counted_as_dropped);
   return UNITY_END();
 }
