@@ -618,3 +618,36 @@ hardware):
   (never with the normal build); and whether a frame can reach the
   host altered (two passes with the 500 us wait delivered 254 and 253
   of 255 with nothing dropped by the ARQ).
+- 2026-12-05 (bench, third round at 1040 kbps, three passes per
+  variant, all in the throwaway worktree, with a trace that prints one
+  line per corrupt frame and nothing else; captures in
+  docs/internal/bench/traces/round3):
+  - Base, the main tree's code: stale 51, 36, 39; NAK 20, 7, 5; 6.18 s
+    in a stalled pass and 4.86 s; one frame dropped by the ARQ in two
+    passes. At the sender 3, 7 and 6 corrupt frames arrived, almost
+    none of them 6 bytes long: the lost ACKs (36 to 51 per pass) do not
+    arrive at all, not even corrupt.
+  - A 600 us hold on the ACK alone: 2.62 s with 6 stale, 3 NAKs and no
+    corrupt frame (155 kb/s, the best pass so far), then 6.01 s (39
+    stale, 26 NAKs) and 5.98 s (19 stale, 2 frames dropped). Not
+    consistent.
+  - 500 us after every reception: stale 23, 3, 11; NAK 32, 18, 29.
+  The room moved between passes: 0 to 12 corrupt frames per pass at
+  the receiver, and the bad passes are those with corruption on the
+  data channel. Single passes cannot separate variants; interleave
+  them.
+  Frame by frame at the host (content match): every pass delivered
+  what the host waited for, with one exception. With the ACK hold,
+  pass 2 delivered frame 50 (246 bytes) with 8 consecutive bytes
+  altered (positions 2 to 9) and the ARQ counted it as delivered.
+  Nothing inside the link checks a payload (no CRC in the L2 PDU, none
+  in HDLC). Two passes of the second round with a 500 us wait delivered
+  254 and 253 of 255 intact with the port open and nothing dropped:
+  most likely the same thing. Not seen with the main firmware in 23
+  passes with a content check, heavy-loss passes included.
+  Correction to an earlier reading: `o_dropped` (bytes) at 77 in a pass
+  that gave up at its 60 s cap is an 8-byte and a 64-byte frame
+  delivered after the host had closed the port (10 and 67 bytes on the
+  wire), the designed behaviour.
+  Boards left on the main build at 260 kbps; gate PASS at the end of
+  the round.

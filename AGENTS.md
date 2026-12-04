@@ -71,6 +71,10 @@ flrnode/
   CRC here; integrity is RNS's end-to-end, reliability is the ARQ
   layer). One L3 frame is 0-512 B, and a bridge must take a full frame
   written in one serial burst (ESP32: size the driver RX buffer, 2048 B).
+  The L2 PDU carries no CRC either, so a frame altered inside the link
+  reaches the host as delivered (seen once, 2026-12-05: 8 bytes of a
+  246-byte frame, 1040 kbps, an experimental build under heavy loss).
+  An L2 integrity check is an open decision (a protocol.md change).
 - **MTU chain**: RNS default MTU 500 B → firmware fragments frames >
   transport MTU. ESP-NOW MTU = 250 B; FLRC MTU = 127 B. Reassembly +
   dedup on RX. A transport may declare a minimum frame length
@@ -284,6 +288,12 @@ into STATUS.md.
   255 frames took 2.75 s to 6.71 s at 1040 kbps, all delivered).
   Repeat ten times (`repeat.py` in `docs/internal/bench/`) and quote
   best, median and worst.
+- `repeat.py`'s `delivered` count is by content; `exact=False` only
+  says the received list holds other runs too (trace text between
+  frames). `lostframes.py` gives the frame-by-frame truth.
+- `o_dropped` counts output bytes the host did not take (port closed,
+  or not draining). A pass that gives up at its time cap shows there
+  the frames delivered after the host closed the port: not a loss.
 - To isolate a radio defect: `pio run -e t3s3_diag` (interactive bench
   tool, commands at the top of firmware/src/diag_app.cpp; no transport,
   no HDLC) and the `FLR_M1_VERBOSE` build flag (JSON traces, off by
