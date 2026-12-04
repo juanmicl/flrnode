@@ -22,6 +22,14 @@ static void beginOk(flr::FlrcTransport& t) {
   t.onFrame(frameCb, nullptr);
 }
 
+// True when the ordered call log holds at least one entry named `name`.
+static bool logHas(const char* name) {
+  for (unsigned i = 0; i < radiolib_stub::callCount &&
+                        i < radiolib_stub::kLogCap; ++i)
+    if (strcmp(radiolib_stub::log[i], name) == 0) return true;
+  return false;
+}
+
 // The DIO1 ISR is flag-only: no RadioLib call may run in interrupt
 // context (their SPI busy-waits call yield(), i.e. vPortYield(), which
 // panics from an ISR). Nothing is delivered before pump() services it.
@@ -49,16 +57,15 @@ static void rx_good_frame() {
   TEST_ASSERT_EQUAL_INT16(-71, g_rssi);  // packet RSSI (stub default)
   TEST_ASSERT_EQUAL_INT16(-71, t.stats().lastRssi);
   TEST_ASSERT_EQUAL_UINT32(1, t.stats().rx);
-  // ... and the service re-armed continuous RX via the public clear
-  // path (clearIrqStatus is protected in RadioLib 8.0.0).
-  TEST_ASSERT_EQUAL_STRING("finish_transmit",
-                           radiolib_stub::log[radiolib_stub::callCount - 3]);
-  TEST_ASSERT_EQUAL_STRING("start_receive",
+  // The service ended with the flags dropped; the chip stayed in RX the
+  // whole cycle (rx_never_leaves_rx / rx_cycle_transactions pin it).
+  TEST_ASSERT_EQUAL_STRING("clear_irq",
                            radiolib_stub::log[radiolib_stub::callCount - 1]);
 }
 
-// Both drop paths: a corrupt payload (CRC) and a bad header. Each must
-// re-arm RX (three stub calls) and deliver nothing.
+// Both drop paths: a corrupt payload (CRC) and a bad header. Each is
+// read out of the chip (FIFO status + flags) and nothing else happens:
+// two transactions, no payload read, nothing delivered.
 static void rxDropCase(uint16_t badFlag) {
   flr::FlrcTransport t;
   beginOk(t);
@@ -69,13 +76,13 @@ static void rxDropCase(uint16_t badFlag) {
   radiolib_stub::fireDio1();
   assertIsrMadeNoRadioCalls(before);
   t.pump();
-  // Exactly three new stub calls: finish_transmit clears the flags,
-  // var_len_127 + start_receive re-arm. Without the count check this
-  // would pass vacuously if the frame were merely ignored.
-  TEST_ASSERT_EQUAL_UINT32(before + 3, radiolib_stub::callCount);
-  TEST_ASSERT_EQUAL_STRING("finish_transmit",
-                           radiolib_stub::log[radiolib_stub::callCount - 3]);
-  TEST_ASSERT_EQUAL_STRING("start_receive",
+  // Exactly two new stub calls: the 0x17 FIFO-status read and the flag
+  // clear. Without the count check this would pass vacuously if the
+  // frame were merely ignored.
+  TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("spi_read_stream",
+                           radiolib_stub::log[radiolib_stub::callCount - 2]);
+  TEST_ASSERT_EQUAL_STRING("clear_irq",
                            radiolib_stub::log[radiolib_stub::callCount - 1]);
   TEST_ASSERT_EQUAL_UINT32(0, g_len);  // nothing delivered
   TEST_ASSERT_EQUAL_UINT32(0, t.stats().rx);
@@ -104,10 +111,11 @@ static void rxShortDroppedCase(size_t len) {
   t.pump();
   TEST_ASSERT_EQUAL_UINT32(0, g_len);         // never reaches the callback
   TEST_ASSERT_EQUAL_UINT32(0, t.stats().rx);  // not counted
-  // Not read (there is nothing to read), only re-armed.
-  TEST_ASSERT_EQUAL_UINT32(before + 3, radiolib_stub::callCount);
-  TEST_ASSERT_EQUAL_STRING("start_receive",
+  // Not read (there is nothing to read): FIFO status + flag clear only.
+  TEST_ASSERT_EQUAL_UINT32(before + 2, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("clear_irq",
                            radiolib_stub::log[radiolib_stub::callCount - 1]);
+  TEST_ASSERT_FALSE(logHas("read_buffer"));
 }
 
 static void rx_shorter_than_min_frame_dropped() {
@@ -200,45 +208,11 @@ static void rx_shorter_than_last_tx_delivered() {
   TEST_ASSERT_EQUAL_UINT32(1, t.stats().rx);
 }
 
-// An RX re-arm is finishTransmit -> variablePacketLengthMode(127) ->
-// startReceive, in that order: the length is back before RX restarts.
-static void assertRearmTail() {
-  const unsigned c = radiolib_stub::callCount;
-  TEST_ASSERT_EQUAL_STRING("finish_transmit", radiolib_stub::log[c - 3]);
-  TEST_ASSERT_EQUAL_STRING("var_len_127", radiolib_stub::log[c - 2]);
-  TEST_ASSERT_EQUAL_STRING("start_receive", radiolib_stub::log[c - 1]);
-}
-
-static void rearm_after_tx_done_restores_rx_length() {
-  flr::FlrcTransport t;
-  beginOk(t);
-  const uint8_t tx[13] = {0xEE};
-  TEST_ASSERT_TRUE(t.send(tx, sizeof(tx)));
-  t.pump();  // pop head + LBT Go + TX
-  const unsigned before = radiolib_stub::callCount;
-  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_TX_DONE;
-  radiolib_stub::fireDio1();
-  assertIsrMadeNoRadioCalls(before);
-  t.pump();
-  // Exactly three calls: finish, restore the length, restart RX.
-  TEST_ASSERT_EQUAL_UINT32(before + 3, radiolib_stub::callCount);
-  assertRearmTail();
-}
-
-static void rearm_after_rx_restores_rx_length() {
-  flr::FlrcTransport t;
-  beginOk(t);
-  const uint8_t pkt[6] = {1, 2, 3, 4, 5, 6};
-  radiolib_stub::injectRx(6, pkt);
-  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
-  const unsigned before = radiolib_stub::callCount;
-  radiolib_stub::fireDio1();
-  assertIsrMadeNoRadioCalls(before);
-  t.pump();
-  // read_data, then the three re-arm calls.
-  TEST_ASSERT_EQUAL_UINT32(before + 4, radiolib_stub::callCount);
-  assertRearmTail();
-}
+// An RX cycle no longer re-arms anything (the chip never leaves RX;
+// rx_never_leaves_rx and rx_cycle_transactions pin that), and the TX
+// length/re-arm pair is pinned in test_flrc_tx
+// (tx_sets_its_length_then_rx_max_is_restored). The old rearm tests are
+// gone with the startReceive detour.
 
 // The L2 sender holds the base interface: the limit must arrive through
 // the virtual override, not the base default of 0.
@@ -269,6 +243,78 @@ static void send_refuses_below_min_frame() {
   TEST_ASSERT_EQUAL_UINT8_ARRAY(f6, radiolib_stub::txBuf, 6);
 }
 
+// The fast RX path reads the chip's FIFO in place and never leaves RX:
+// no standby, no finish_transmit, no start_receive, no read_data in the
+// whole log, and the chip is still listening after the cycle (bench
+// 2026-12-04: the 0x17/0x1D stream reads replaced the
+// readData/getRSSI/finishTransmit/startReceive detour).
+static void rx_never_leaves_rx() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t pkt[11];
+  for (int i = 0; i < 11; ++i) pkt[i] = (uint8_t)(i * 9 + 1);
+  radiolib_stub::injectRx(11, pkt);
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
+  const unsigned before = radiolib_stub::callCount;  // cycle starts here
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(11, g_len);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(pkt, g_buf, 11);
+  // The cycle itself must add none of the leave-RX calls (begin()'s
+  // initial start_receive is outside this window).
+  for (unsigned i = before; i < radiolib_stub::callCount; ++i) {
+    TEST_ASSERT_NOT_EQUAL(0, strcmp(radiolib_stub::log[i], "standby"));
+    TEST_ASSERT_NOT_EQUAL(0, strcmp(radiolib_stub::log[i], "finish_transmit"));
+    TEST_ASSERT_NOT_EQUAL(0, strcmp(radiolib_stub::log[i], "start_receive"));
+    TEST_ASSERT_NOT_EQUAL(0, strcmp(radiolib_stub::log[i], "read_data"));
+  }
+  TEST_ASSERT_EQUAL_STRING("rx", radiolib_stub::chipMode);
+}
+
+// The chip stores the payload at its own FIFO offset and reports that
+// offset in the 0x17 reply: the transport must hand it to read_buffer
+// and deliver the bytes from there, not assume offset 0.
+static void rx_reads_at_chip_offset() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  uint8_t pkt[11];
+  for (int i = 0; i < 11; ++i) pkt[i] = (uint8_t)(i * 9 + 1);
+  radiolib_stub::rxOff = 64;
+  radiolib_stub::injectRx(11, pkt);  // payload lands at buffer offset 64
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(11, g_len);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(pkt, g_buf, 11);
+  TEST_ASSERT_EQUAL_UINT8(64, radiolib_stub::readBufOff);
+  TEST_ASSERT_EQUAL_UINT8(11, radiolib_stub::readBufLen);
+}
+
+// One good RX cycle is exactly four SPI transactions, in order:
+// buffer status (0x17), payload (read_buffer), packet status (0x1D,
+// carries the packet RSSI), clear flags. No re-arm transaction at all.
+static void rx_cycle_transactions() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  const uint8_t pkt[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  radiolib_stub::injectRx(sizeof(pkt), pkt);
+  radiolib_stub::irqFlags = RADIOLIB_SX128X_IRQ_RX_DONE;
+  const unsigned before = radiolib_stub::callCount;
+  radiolib_stub::fireDio1();
+  t.pump();
+  TEST_ASSERT_EQUAL_UINT32(before + 4, radiolib_stub::callCount);
+  TEST_ASSERT_EQUAL_STRING("spi_read_stream", radiolib_stub::log[before]);
+  TEST_ASSERT_EQUAL_UINT16(RADIOLIB_SX128X_CMD_GET_RX_BUFFER_STATUS,
+                           radiolib_stub::cmdAt[before]);
+  TEST_ASSERT_EQUAL_STRING("read_buffer", radiolib_stub::log[before + 1]);
+  TEST_ASSERT_EQUAL_STRING("spi_read_stream", radiolib_stub::log[before + 2]);
+  TEST_ASSERT_EQUAL_UINT16(RADIOLIB_SX128X_CMD_GET_PACKET_STATUS,
+                           radiolib_stub::cmdAt[before + 2]);
+  TEST_ASSERT_EQUAL_STRING("clear_irq", radiolib_stub::log[before + 3]);
+  TEST_ASSERT_EQUAL_UINT32(8, g_len);
+  TEST_ASSERT_EQUAL_INT16(-71, g_rssi);  // from the 0x1D packet status
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(rx_good_frame);
@@ -279,8 +325,9 @@ int main() {
   RUN_TEST(rx_latch_coalesces_until_serviced);
   RUN_TEST(rx_longer_than_last_tx_delivered);
   RUN_TEST(rx_shorter_than_last_tx_delivered);
-  RUN_TEST(rearm_after_tx_done_restores_rx_length);
-  RUN_TEST(rearm_after_rx_restores_rx_length);
+  RUN_TEST(rx_never_leaves_rx);
+  RUN_TEST(rx_reads_at_chip_offset);
+  RUN_TEST(rx_cycle_transactions);
   RUN_TEST(min_frame_len_is_6);
   RUN_TEST(send_refuses_below_min_frame);
   return UNITY_END();

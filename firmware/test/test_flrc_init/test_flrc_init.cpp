@@ -1,4 +1,5 @@
 #include <unity.h>
+#include <string.h>
 #include "RadioLib.h"  // stub (native_flrc env: -I test/support)
 #include "transport/flrc_transport.h"
 
@@ -12,9 +13,10 @@ static void begin_init_order() {
   TEST_ASSERT_TRUE(t.begin());
   static const char* expect[] = {
       "module", "spi_begin", "beginFLRC", "high_sens", "sync_word",
-      "crc3", "var_len_127", "dio1_action", "start_receive"};
-  TEST_ASSERT_EQUAL_UINT32(9, radiolib_stub::callCount);
-  for (unsigned i = 0; i < 9; ++i)
+      "crc3", "var_len_127", "dio1_action", "start_receive",
+      "dio_irq_params"};
+  TEST_ASSERT_EQUAL_UINT32(10, radiolib_stub::callCount);
+  for (unsigned i = 0; i < 10; ++i)
     TEST_ASSERT_EQUAL_STRING(expect[i], radiolib_stub::log[i]);
   // Captured radio config: defaults per spec decision 3.
   TEST_ASSERT_EQUAL_UINT32(RADIOLIB_UNIT_MEGA(2440),
@@ -67,10 +69,35 @@ static void begin_rate_and_freq_setters() {
                            radiolib_stub::cfg.frequency);
 }
 
+// One static DIO1 mapping is written once, at the end of begin(): the
+// whole RX-side error set latched into the global mask, RX_DONE and
+// TX_DONE routed to DIO1. No later transition may touch it.
+static void begin_sets_static_dio_mapping() {
+  radiolib_stub::resetStub();
+  flr::FlrcTransport t;
+  TEST_ASSERT_TRUE(t.begin());
+  TEST_ASSERT_EQUAL_UINT32(
+      RADIOLIB_SX128X_IRQ_RX_DONE | RADIOLIB_SX128X_IRQ_TX_DONE |
+          RADIOLIB_SX128X_IRQ_CRC_ERROR | RADIOLIB_SX128X_IRQ_HEADER_ERROR,
+      radiolib_stub::dioIrqMask);
+  TEST_ASSERT_EQUAL_UINT32(
+      RADIOLIB_SX128X_IRQ_RX_DONE | RADIOLIB_SX128X_IRQ_TX_DONE,
+      radiolib_stub::dioIrqDio1);
+  TEST_ASSERT_EQUAL_UINT32(RADIOLIB_SX128X_IRQ_NONE,
+                           radiolib_stub::dioIrqDio2);
+  TEST_ASSERT_EQUAL_UINT32(RADIOLIB_SX128X_IRQ_NONE,
+                           radiolib_stub::dioIrqDio3);
+  unsigned n = 0;
+  for (unsigned i = 0; i < radiolib_stub::callCount; ++i)
+    if (strcmp(radiolib_stub::log[i], "dio_irq_params") == 0) ++n;
+  TEST_ASSERT_EQUAL_UINT32(1, n);  // written once, never again
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(begin_init_order);
   RUN_TEST(begin_fail_stage);
   RUN_TEST(begin_rate_and_freq_setters);
+  RUN_TEST(begin_sets_static_dio_mapping);
   return UNITY_END();
 }

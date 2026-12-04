@@ -16,6 +16,21 @@
 
 namespace flr {
 
+// RadioLib keeps the chip-level primitives protected: lift only what
+// the fast path needs (getMod for the raw stream reads, readBuffer/
+// writeBuffer/clearIrqStatus/setRx/setTx/setDioIrqParams).
+class FlrcRadio : public SX1280 {
+ public:
+  using SX1280::SX1280;
+  using SX128x::getMod;
+  using SX128x::readBuffer;
+  using SX128x::writeBuffer;
+  using SX128x::clearIrqStatus;
+  using SX128x::setRx;
+  using SX128x::setTx;
+  using SX128x::setDioIrqParams;
+};
+
 // FLRC transport over the SX1280 (RadioLib 8.0.0), LilyGO T3S3
 // "Without PA" variant. Pins are fixed per docs/wiring.md: SPI SCK 5 /
 // MISO 3 / MOSI 6, NSS 7, RST 8, BUSY 36, DIO1 9; NO RF switch on this
@@ -26,7 +41,7 @@ namespace flr {
 // (or by pump()'s own retry in ping-pong builds), and — because
 // RadioLib has no internal send queue — a static TX FIFO (flr::
 // RingBuffer reuse, 8 usable frames) drained one frame per pump() with
-// LBT before each startTransmit (protocol.md section 7.2).
+// LBT before each TX staging (protocol.md section 7.2).
 class FlrcTransport : public Transport {
  public:
   FlrcTransport();
@@ -62,10 +77,11 @@ class FlrcTransport : public Transport {
   // Registers the RX callback invoked by pump().
   // Context: setup. Blocking: never. Failure: none.
   void onFrame(FrameCb cb, void* ctx) override;
-  // Loop-side work: service the DIO1 latch (read the packet, finish
-  // TX, re-arm RX), drain the RX ring into the callback and run one TX
-  // step (LBT -> startTransmit -> TX_DONE bookkeeping). After a TX_DONE
-  // the next TX waits kFlrcTurnaroundMs: the far end is still deaf.
+  // Loop-side work: service the DIO1 latch (read the RX packet in
+  // place, clear the TX flags, re-arm RX), drain the RX ring into the
+  // callback and run one TX step (LBT -> stage from RX -> setTx ->
+  // TX_DONE bookkeeping). After a TX_DONE the next TX waits
+  // kFlrcTurnaroundMs: the far end is still deaf.
   // Context: main loop. Blocking: bounded by ring capacity plus a few
   // SPI transactions (< 2 ms) when a packet arrived.
   // Failure: none.
@@ -83,9 +99,10 @@ class FlrcTransport : public Transport {
   uint32_t peerTurnaroundMs() const override {
     return kFlrcPeerTurnaroundMs;
   }
-  // Returns-and-clears a pending RADIO send failure (startTransmit
-  // error). LBT give-up never sets this. Context: loop. Blocking:
-  // never. Bridge consumes it as retry #1 (protocol.md 7.1).
+  // Returns-and-clears a pending RADIO send failure (TX staging error:
+  // packet params, buffer write or setTx). LBT give-up never sets this.
+  // Context: loop. Blocking: never. Bridge consumes it as retry #1
+  // (protocol.md 7.1).
   bool takeSendFailed() override;
   // Init diagnostics for main's boot error line.
   // Context: any. Blocking: never. Failure: none.
@@ -103,14 +120,15 @@ class FlrcTransport : public Transport {
  private:
   static void FLR_IRAM dio1Isr_();  // flag-only: latches irqPending_
   // Loop-context radio work latched by dio1Isr_: read the RX packet
-  // into the ring, finish TX, re-arm continuous RX.
+  // into the ring, clear the TX flags, re-arm continuous RX.
   void serviceIrq_();
   // Back to continuous RX with the packet-length field restored first:
-  // RadioLib's TX staging writes the sent length into it and
-  // startReceive() leaves it, so after a TX no longer frame is stored.
-  // Context: loop (serviceIrq_). Blocking: a few SPI transactions, like
-  // the startReceive it wraps. Failure: RadioLib errors are traced and
-  // otherwise ignored, as before.
+  // TX staging writes the sent length into it and the chip then stores
+  // no longer frame, so every re-arm stages kFlrcMtu back before
+  // setRx (bench 2026-11-24). Two transactions, no standby detour.
+  // Context: loop (serviceIrq_, TX error path). Blocking: two SPI
+  // transactions. Failure: RadioLib errors are traced and otherwise
+  // ignored, as before.
   void armRx_();
 
   std::atomic<bool> irqPending_{false};  // DIO1 ISR -> loop
@@ -121,15 +139,15 @@ class FlrcTransport : public Transport {
   int8_t txPower_ = kFlrcMaxPower;
   // T3S3 Without-PA wiring (wiring.md): NSS 7, DIO1 9, RST 8, BUSY 36.
   Module mod_;
-  SX1280 radio_;
+  FlrcRadio radio_;    // SX1280 with the fast-path primitives lifted
   RingBuffer ring_;    // RX: serviceIrq_ producer, pump consumer
   RingBuffer txFifo_;  // TX: send producer, pump consumer (8 usable)
   TransportStats stats_{};
   FrameCb cb_ = nullptr;
   void* ctx_ = nullptr;
-  std::atomic<bool> sendFailed_{false};  // startTransmit error -> consumer
+  std::atomic<bool> sendFailed_{false};  // TX staging error -> consumer
   std::atomic<bool> txDone_{false};      // serviceIrq_ -> TX bookkeeping
-  bool txInFlight_ = false;              // startTransmit sent, TX_DONE pend
+  bool txInFlight_ = false;              // setTx sent, TX_DONE pend
   RingFrame txHead_{};                   // FIFO head being transmitted
   bool txHeadValid_ = false;
   uint8_t lbtAttempt_ = 0;
