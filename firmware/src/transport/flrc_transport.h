@@ -114,6 +114,7 @@ class FlrcTransport : public Transport {
   void armRx_();
 
   std::atomic<bool> irqPending_{false};  // DIO1 ISR -> loop
+  std::atomic<uint32_t> isrUs_{0};      // micros() at the latch (profiler)
 
   uint16_t freqMhz_ = kFlrcFreqDefault;
   uint16_t rateKbps_ = 260;

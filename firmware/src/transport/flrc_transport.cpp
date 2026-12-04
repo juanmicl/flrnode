@@ -23,6 +23,14 @@ uint32_t flrNowMs() {
 #endif
 }
 
+uint32_t flrcNowUs() {
+#ifdef ARDUINO
+  return micros();
+#else
+  return 0;
+#endif
+}
+
 uint8_t defaultRng() {
 #if defined(ARDUINO_ARCH_ESP32)
   return (uint8_t)(esp_random() & 0xFF);
@@ -46,6 +54,69 @@ inline void traceRl(const char*, int16_t) {}
 #endif
 
 }  // namespace
+
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+// Bench profiler (build flag): microseconds spent in each RadioLib
+// call of one radio cycle, printed after the radio work so the serial
+// write cannot distort it. One JSON line per cycle: {"t":"cyc","k":kind,
+// "lat":isr->service us,"loop":us since the previous pump(),"deaf":us
+// from the cycle start to the end of the re-arm,"c":[[call,us],...]}
+namespace {
+struct CycTrace {
+  static constexpr unsigned kMax = 10;
+  const char* names[kMax] = {};
+  uint32_t us[kMax] = {};
+  unsigned n = 0;
+  void add(const char* nm, uint32_t d) {
+    if (n < kMax) {
+      names[n] = nm;
+      us[n] = d;
+      ++n;
+    }
+  }
+};
+CycTrace g_cyc;
+uint32_t g_cycStartUs = 0;
+uint32_t g_cycLatUs = 0;
+uint32_t g_loopGapUs = 0;
+uint32_t g_lastPumpUs = 0;
+}  // namespace
+inline void cycBegin() {
+  g_cyc = CycTrace{};
+  g_cycStartUs = micros();
+}
+inline void cycPrint(const char* kind) {
+  char line[320];
+  size_t o = (size_t)snprintf(line, sizeof(line),
+                              "{\"t\":\"cyc\",\"k\":\"%s\",\"lat\":%lu,"
+                              "\"loop\":%lu,\"deaf\":%lu,\"c\":[",
+                              kind, (unsigned long)g_cycLatUs,
+                              (unsigned long)g_loopGapUs,
+                              (unsigned long)(micros() - g_cycStartUs));
+  for (unsigned i = 0; i < g_cyc.n && o + 40 < sizeof(line); ++i) {
+    o += (size_t)snprintf(line + o, sizeof(line) - o, "%s[\"%s\",%lu]",
+                          i ? "," : "", g_cyc.names[i],
+                          (unsigned long)g_cyc.us[i]);
+  }
+  snprintf(line + o, sizeof(line) - o, "]}");
+  Serial.println(line);
+}
+#endif
+// FLR_T(name, call): time one RadioLib call into the cycle trace
+// (identity without FLR_M1_PROFILE).
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+template <class F>
+auto flrTimed(const char* nm, F&& f) -> decltype(f()) {
+  const uint32_t t0 = micros();
+  decltype(f()) r = f();
+  g_cyc.add(nm, micros() - t0);
+  return r;
+}
+#define FLR_T(nm, call) flrTimed(nm, [&]() { return (call); })
+#else
+inline void cycBegin() {}
+#define FLR_T(nm, call) (call)
+#endif
 
 // First-failure gate: records the RadioLib stage + code for main's
 // boot error line.
@@ -114,6 +185,13 @@ void FlrcTransport::onFrame(FrameCb cb, void* ctx) {
 }
 
 void FlrcTransport::pump() {
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+  {
+    const uint32_t t = micros();
+    g_loopGapUs = g_lastPumpUs ? t - g_lastPumpUs : 0;
+    g_lastPumpUs = t;
+  }
+#endif
   serviceIrq_();  // DIO1 latch: read the packet / finish TX / re-arm RX
 #if !defined(FLR_APP_BRIDGE)
   // Ping-pong builds consume the radio failure here (M1 accounting;
@@ -164,21 +242,28 @@ void FlrcTransport::pump() {
       // mid-backoff: waiting out the random 1-15 slots
     } else {
       uint8_t slots = 0;
+      cycBegin();
+      const int16_t rssiNow =
+          FLR_T("lbtRssi", (int16_t)radio_.getRSSI(false));
       const LbtDecision d =
-          lbtDecide((int16_t)radio_.getRSSI(false), lbtAttempt_,
-                    rng_ ? rng_() : defaultRng(), &slots);
+          lbtDecide(rssiNow, lbtAttempt_, rng_ ? rng_() : defaultRng(), &slots);
       if (d == LbtDecision::Go) {
         // Leave RX BEFORE staging the TX, as RadioLib's blocking
         // transmit() does: the async startTransmit() reconfigures packet
         // params and writes the shared TX/RX data buffer while the chip
         // is still in RX. Bench 2026-11-24: keeping the call; it was not
         // the cause of the bridge loss.
-        traceRl("standby", radio_.standby());
+        traceRl("standby", FLR_T("standby", radio_.standby()));
         // The instant RSSI above was valid: the chip had been in RX for
         // at least one loop tick before the LBT probe (>> the ~100 us
         // the front end needs).
-        const int16_t r = radio_.startTransmit(txHead_.data, txHead_.len);
+        const int16_t r =
+            FLR_T("startTransmit",
+                  radio_.startTransmit(txHead_.data, txHead_.len));
         traceRl("startTransmit", r);
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+        cycPrint("tx_start");
+#endif
         if (r != RADIOLIB_ERR_NONE) {
           sendFailed_.store(true, std::memory_order_relaxed);
 #if !defined(FLR_APP_BRIDGE)
@@ -239,8 +324,8 @@ bool FlrcTransport::takeSendFailed() {
 
 void FlrcTransport::armRx_() {
   traceRl("variablePacketLengthMode",
-          radio_.variablePacketLengthMode(kFlrcMtu));
-  traceRl("startReceive", radio_.startReceive());
+          FLR_T("varLen", radio_.variablePacketLengthMode(kFlrcMtu)));
+  traceRl("startReceive", FLR_T("startRx", radio_.startReceive()));
 }
 
 void FLR_IRAM FlrcTransport::dio1Isr_() {
@@ -251,13 +336,21 @@ void FLR_IRAM FlrcTransport::dio1Isr_() {
   // radio work via serviceIrq_().
   if (g_self != nullptr) {
     g_self->irqPending_.store(true, std::memory_order_relaxed);
+    g_self->isrUs_.store(flrcNowUs(), std::memory_order_relaxed);
   }
 }
 
 void FlrcTransport::serviceIrq_() {
   if (!irqPending_.load(std::memory_order_relaxed)) return;
   irqPending_.store(false, std::memory_order_relaxed);
-  const uint16_t flags = radio_.getIrqStatus();
+  cycBegin();
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+  {
+    const uint32_t isrUs = isrUs_.load(std::memory_order_relaxed);
+    g_cycLatUs = isrUs ? g_cycStartUs - isrUs : 0;
+  }
+#endif
+  const uint16_t flags = FLR_T("irqStatus", radio_.getIrqStatus());
 #if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
   {  // bench tracing (build flag): every serviced IRQ, raw
     char line[96];
@@ -267,8 +360,12 @@ void FlrcTransport::serviceIrq_() {
   }
 #endif
   if (flags & RADIOLIB_SX128X_IRQ_TX_DONE) {
-    traceRl("finishTransmit", radio_.finishTransmit());  // clears the flags
+    traceRl("finishTransmit",
+            FLR_T("finishTx", radio_.finishTransmit()));  // clears the flags
     armRx_();
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+    cycPrint("tx_done");
+#endif
     txDone_.store(true, std::memory_order_relaxed);
   }
   if (!(flags & RADIOLIB_SX128X_IRQ_RX_DONE)) return;
@@ -277,14 +374,14 @@ void FlrcTransport::serviceIrq_() {
   // frame). Requiring it dropped every valid frame in silence.
   const bool bad = (flags & (RADIOLIB_SX128X_IRQ_CRC_ERROR |
                              RADIOLIB_SX128X_IRQ_HEADER_ERROR)) != 0;
-  const size_t len = radio_.getPacketLength(true);
+  const size_t len = FLR_T("pktLen", radio_.getPacketLength(true));
   if (!bad) {
     uint8_t buf[kFlrcMtu];
     // Under kFlrcMinFrame the chip raises RX_DONE with the right length
     // but stores nothing (bench 2026-11-24): stale buffer bytes, so the
     // frame is dropped like a corrupt one, unread and uncounted.
     if (len >= kFlrcMinFrame && len <= kFlrcMtu) {
-      traceRl("readData", radio_.readData(buf, len));
+      traceRl("readData", FLR_T("readData", radio_.readData(buf, len)));
 #if defined(FLR_M1_VERBOSE) && defined(ARDUINO)
       {  // bench tracing (build flag): every PDU delivered to the ring
         uint8_t dbgOff = 0;
@@ -301,8 +398,8 @@ void FlrcTransport::serviceIrq_() {
         Serial.println(line);
       }
 #endif
-      ring_.push(buf, (uint16_t)len,
-                 (int16_t)radio_.getRSSI(true));  // packet RSSI
+      const int16_t pktRssi = FLR_T("rssiPkt", (int16_t)radio_.getRSSI(true));
+      ring_.push(buf, (uint16_t)len, pktRssi);  // packet RSSI
     }  // len 0 / > 127: impossible via the variable-length header; guarded
        // anyway so the ring stays clean.
   } else {
@@ -320,8 +417,11 @@ void FlrcTransport::serviceIrq_() {
   // clearIrqStatus() is protected in RadioLib 8.0.0: the public way to
   // clear flags (and the standby readData left us in) is finishTransmit
   // -> startReceive (both public; ELRS-equivalent re-arm path).
-  traceRl("finishTransmit", radio_.finishTransmit());
+  traceRl("finishTransmit", FLR_T("finishTx", radio_.finishTransmit()));
   armRx_();  // re-arm continuous RX (length restored first)
+#if defined(FLR_M1_PROFILE) && defined(ARDUINO)
+  cycPrint("rx");
+#endif
 }
 
 }  // namespace flr
