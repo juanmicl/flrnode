@@ -419,5 +419,22 @@ hardware):
   retransmissions are stale and stay silent: about 1 send in 100
   stalls for 1.4 s and is counted as dropped. The sender-reboot fix
   being implemented answers a RETRY retransmission of a frame the
-  receiver already has, which is this case. Boards left at 260 kbps,
-  both reset. Still to run on the pair: the sender-alone reboot test.
+  receiver already has, which is this case.
+  Throughput and latency with 3111dc9 (same bench, A -> B, the
+  255-frame set of `flrn test`, 50780 bytes, 8 frames in flight):
+
+  | rate kbps | 255 frames in | goodput  | tx_retries | tx_dropped | airtime  |
+  | 260       | 8.87 s        | 45.8 kb/s| 45         | 3          | 2654 ms  |
+  | 520       | 5.50 s        | 73.8 kb/s| 17         | 1          | 1256 ms  |
+  | 1040      | 7.85 s        | 51.8 kb/s| 46         | 3          | 687 ms   |
+
+  Delivered 255/255 at each rate. One frame at a time, median latency
+  for 8 B / 123 B / 246 B / 512 B: 3.5 / 9.4 / 19.1 / 42.3 ms at 260;
+  3.0 / 6.5 / 12.6 / 29.3 ms at 520; 2.5 / 4.8 / 10.1 / 24.6 ms at
+  1040. The slow outliers (up to 1.2 s) are the lost-ACK stalls. Air
+  time is 30%, 23% and 9% of the capture: the rest is turnaround
+  (about 4-5 ms per fragment and 3 ms per frame) and the stalls, which
+  is what holds 1040 kbps below 520 here. Bench numbers for STATUS,
+  not docs/benchmarks.md rows (no distance, LOS or p95 yet).
+  Boards left at 260 kbps, both reset. Still to run on the pair: the
+  sender-alone reboot test.
