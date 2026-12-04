@@ -482,3 +482,18 @@ hardware):
   now sent once more and answered, so the count follows the reply loss
   of the moment, which the ping-pong entry above shows is not
   settled. Boards left at 260 kbps with the bridge firmware.
+- 2026-12-04 (review follow-ups; native only): an independent review
+  of ba6b9b4 found no Critical defect and two gaps at a lone reboot,
+  both outside the bench's 20/20. (1) With the peer's cum at 65529 to
+  65534 and more frames queued than the window had room, the wrap
+  band wedged again (reproduced natively: 0 of 8 delivered, the next
+  frame parked for good): a window frame is now never started beyond
+  `lastCum_ + W`, the tail waits for the cum to advance. (2) With a
+  young receiver (cum below about 16) and frames half received, a
+  lone sender reboot can merge frames with no counter moving: no fix
+  without sender identity in the PDU; pinned by a characterisation
+  test and listed in protocol.md 5.4 among four residuals. Also: the
+  rule that ignores ACKs before the first allocation and the cost of a
+  lost final ACK are pinned, the base stale and overflow rules carry
+  the RETRY exception, and `tx_frags` is no longer counted twice on a
+  re-key. Not on the bench: the wrap band needs a cum near 65535.

@@ -141,7 +141,10 @@ protocol.md section 7.2 has the details):
 
 ## Code conventions
 
-- C++17, PlatformIO. One .h/.cpp per module under src/core or src/transport.
+- C++11 on the boards, C++17 in the native suites, PlatformIO. The
+  Arduino cores compile the firmware as gnu++11: no generic lambdas, no
+  return-type deduction. One .h/.cpp per module under src/core or
+  src/transport.
 - No dynamic allocation in steady state (pre-allocated ring buffers,
   static pools). No String class in core. millis()-based scheduling,
   no delay() in tasks.
@@ -241,7 +244,9 @@ into STATUS.md.
 - Every bench procedure used to reset both boards, which hid a wedge:
   a node that rebooted alone on the sending side wedged that direction
   until the receiver was reset and then the sender (fixed 2026-12-04,
-  protocol.md section 5.4; two residuals are documented there).
+  protocol.md section 5.4; four residuals are documented there, the
+  worst being a merged frame, with no counter for it, when the reboot
+  hits a receiver that has delivered fewer than about 16 frames).
   Exercise a lone reboot on purpose before calling a flow robust
   (TEST-CHECKLIST step 3 has the procedure).
 

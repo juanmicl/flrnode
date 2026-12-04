@@ -262,10 +262,12 @@ Part 3 matrix; anomalies shape Part 2 instead).
   comes (`tx_window_overflow` on the sender, `rx_stale` climbing on the
   receiver). Workaround: reset the RECEIVER first, then the sender.
   Since ba6b9b4 the direction recovers by itself (bench: 20/20 after a
-  lone reboot, both directions). Two documented residuals remain
-  (protocol.md section 5.4): right after a reset that leaves the
-  peer's cum at 8 or less, the frames numbered at or below it are
-  lost; and at cum 65529.
+  lone reboot, both directions). Four documented residuals remain
+  (protocol.md section 5.4). The one to know at the bench: a lone
+  reboot while the receiver is young (fewer than about 16 frames
+  delivered since its boot) with frames half received can deliver a
+  merged frame, and no counter shows it. Reproduce a lone reboot only
+  after the receiver has carried a few dozen frames.
 - `t3s3_diag` transmits without the LBT check: a bench-only exception
   (docs/compliance.md), never a product build.
 - esptool stops at the stub handshake on one board → upload with
