@@ -572,3 +572,21 @@ hardware):
   calls did); whether the chip raises RX_DONE together with the CRC
   error is not known. If it does not, the error flag stays latched
   until the next flags clear and that clear costs one good frame.
+- 2026-12-04 (bench, no holds at all: both turnaround constants at
+  0 ms on cb4e925, throwaway worktree): pairs of 100-byte frames
+  written back-to-back needed no retry in 20 of 20 pairs at host gaps
+  of 0, 2 and 4 ms (246 bytes: 19 of 20 at gap 0, 20 of 20 at gap 4).
+  Ten passes of the 255-frame set per rate, all 255/255: at 260 kbps
+  3.72 s at best, 3.80 s median, 4.05 s at worst (109, 107 and
+  100 kb/s); at 1040 kbps, over nine passes (one skipped: a board did
+  not report the rate on its boot line), 3.41 s, 3.47 s and 5.04 s
+  (119, 117 and 81 kb/s). Gate PASS at the three rates, soaks 255/255
+  each way, sender-alone reboot 20/20 after, both directions. Against
+  the 1 ms holds (3.82 s in one pass at 260) this gains nothing worth
+  a thinner margin: the 1 ms holds stay.
+  The same runs show what limits 1040 kbps: every pass there, with 1 ms
+  holds (37 retries, 30 stale) or without, retransmits 30 to 50
+  fragments the receiver already had (rx_stale 30-37, ack_sent 285-292
+  against 256 in a clean pass). With the old radio path a clean pass
+  had 1 to 9. Each one waits out the 60 ms retry timer: about 1.9 s of
+  a 3.5 s pass. At 260 kbps 1 to 2, at 520 kbps 7 in one pass.
