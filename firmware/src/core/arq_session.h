@@ -103,6 +103,12 @@ class ArqSession {
   // window top (lastCum_ + W, section 5.1). Modular: handles SEQ wrap.
   // Context: loop/pump. Blocking: never. Failure: none.
   bool seqWouldOverflow_() const;
+  // True when `seq` already sits beyond the receiver's window top
+  // (lastCum_ + W, section 5.1) — a frame there would be overflow-
+  // dropped by the receiver. False while lastCum_ == 0 (the peer's cum
+  // is unknown; nothing has been accepted). Modular: handles SEQ wrap.
+  // Context: loop/pump. Blocking: never. Failure: none.
+  bool beyondPeerWindow_(uint16_t seq) const;
   // Per-fragment payload budget for an L3 frame of len bytes: one byte
   // below mtuPayload_ when the last fragment would otherwise be a single
   // byte on a transport with a minimum frame (section 6).
@@ -139,9 +145,14 @@ class ArqSession {
   // allocation first — a fresh SEQ each (allocation resumes from the
   // foreign ACK's cum), retries, covered bits, last-send times, started
   // flag and pending NAKs reset; allocOrder, payload and fragmentation
-  // kept. Counters untouched (nothing dropped, tx_frags not
-  // re-counted). Context: pump (from onPdu). Blocking: bounded by the
-  // window. Failure: none (SEQs stay inside the ACKed window).
+  // kept; a frame that was started has its fragment count subtracted
+  // from tx_frags (startFrame_ adds it back when the pacing starts the
+  // re-keyed frame). Counters otherwise untouched (nothing dropped).
+  // Context: pump (from onPdu). Blocking: bounded by the window.
+  // Failure: none (a re-keyed frame can land beyond the receiver's
+  // window edge at the wrap — the 8th frame at cum 65528 sits at
+  // distance 9 until the cum reaches 65535; such a frame is held
+  // unstarted by the start gate until the cum advances).
   void rekeyWindow_();
   void promoteBacklog_(uint32_t nowMs);
   void emitAck_();

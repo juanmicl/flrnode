@@ -57,6 +57,12 @@ bool ArqSession::seqWouldOverflow_() const {
   return (int16_t)(uint16_t)(nxt - top) > 0;
 }
 
+bool ArqSession::beyondPeerWindow_(uint16_t seq) const {
+  if (lastCum_ == 0) return false;  // peer cum unknown: never hold
+  const uint16_t top = (uint16_t)(lastCum_ + kWindow);
+  return (int16_t)(uint16_t)(seq - top) > 0;
+}
+
 void ArqSession::setMtuPayload(size_t m) {
   if (m < 4) m = 4;  // L2 header alone
   if (m > kMtuMaxPayload) m = kMtuMaxPayload;
@@ -111,9 +117,12 @@ void ArqSession::startPending_(uint32_t nowMs) {
   for (;;) {
     if (startedCount_() >= maxInFlight_ || !peerDue_(nowMs)) return;
     // Oldest allocation first: a younger frame never jumps the queue.
+    // A frame beyond the receiver's window edge (wrap band) is never
+    // started: it would be overflow-dropped there and its OVERFLOW+RETRY
+    // would wipe the slots that witness the cum's advance (5.4).
     TxFrame* next = nullptr;
     for (auto& f : win_)
-      if (f.seq != 0 && !f.started &&
+      if (f.seq != 0 && !f.started && !beyondPeerWindow_(f.seq) &&
           (next == nullptr ||
            (int32_t)(uint32_t)(f.allocOrder - next->allocOrder) < 0))
         next = &f;
@@ -181,6 +190,9 @@ void ArqSession::rekeyWindow_() {
         next = &f;
     if (next == nullptr) break;
     prev = next->allocOrder;
+    // A started frame's fragments were already counted by startFrame_;
+    // subtract so the re-start below does not count them twice.
+    if (next->started) stats_.txFrags -= next->cnt;
     next->seq = allocSeq_();            // fresh SEQ; allocOrder kept
     next->covered = 0;
     next->nakPending = 0;
@@ -292,6 +304,13 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
       const int16_t behind = (int16_t)(uint16_t)(firstSeq_ - cum);
       if (behind >= 1 && behind <= (int16_t)kWindow) {
         retireAcked_(cum, bitmap);
+        // Wrap-band tail: frames now beyond the receiver's window edge
+        // (they wrap far below the peer's cum) were started on the old
+        // numbering — un-start them so their OVERFLOW+RETRY cannot wipe
+        // the slots that witness the cum's advance. The start gate keeps
+        // them held until the cum advances (5.4).
+        for (auto& f : win_)
+          if (f.seq != 0 && beyondPeerWindow_(f.seq)) f.started = false;
       } else {
         nextSeq_ = cum;
         rekeyWindow_();

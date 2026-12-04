@@ -942,6 +942,11 @@ static void test_sender_reset_stale_and_overflow_bands() {
 // 3 (P-19b). Wrap band: with the peer's cum at 65530 / 65534 the fresh
 // SEQs sit inside the receiver's window; the foreign ACK keeps them (no
 // re-key) and the frame delivers once, after the 5 s GC-advance.
+// Extended (wrap-band tail): more fresh frames than the window has room
+// below the wrap — the frames beyond the receiver's window edge must
+// NOT climb the ladder (their OVERFLOW+RETRY would wipe the completed
+// slots, freeze the cum and park everything); they wait for the cum to
+// advance instead and deliver.
 static void test_sender_reset_below_wrap() {
   static const uint16_t cums[2] = {65530, 65534};
   static uint8_t f[20];
@@ -959,6 +964,53 @@ static void test_sender_reset_below_wrap() {
     TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.delivered.size());
     TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1].data(), 20);
     TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+  }
+  // cum 65534 with 8 frames: seqs 1..6 fit (window positions cum+3..
+  // cum+8), seqs 7..8 wrap far below the peer's cum.
+  {
+    TwoNode n;
+    n.init();
+    plantCum(n, 65534);
+    n.sa.begin(&n.ta, n.curT);
+    for (int i = 1; i < 20; ++i) f[i] = (uint8_t)(i * 7);
+    for (int i = 0; i < 8; ++i) {
+      f[0] = (uint8_t)(140 + i);
+      TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    }
+    n.run(n.curT, n.curT + 6500);             // tail waits for the GC
+    TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)n.delivered.size());
+    for (int i = 0; i < 8; ++i) {
+      f[0] = (uint8_t)(140 + i);
+      TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1 + i].data(), 20);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+    f[0] = 149;                               // nothing parked for good
+    TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    n.run(n.curT, n.curT + 40);
+    TEST_ASSERT_EQUAL_UINT32(10, (uint32_t)n.delivered.size());
+  }
+  // cum 65530 with 3 frames: seqs 1..2 fit, seq 3 wraps below the cum.
+  {
+    TwoNode n;
+    n.init();
+    plantCum(n, 65530);
+    n.sa.begin(&n.ta, n.curT);
+    for (int i = 1; i < 20; ++i) f[i] = (uint8_t)(i * 7);
+    for (int i = 0; i < 3; ++i) {
+      f[0] = (uint8_t)(150 + i);
+      TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    }
+    n.run(n.curT, n.curT + 6500);
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
+    for (int i = 0; i < 3; ++i) {
+      f[0] = (uint8_t)(150 + i);
+      TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1 + i].data(), 20);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+    f[0] = 159;
+    TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    n.run(n.curT, n.curT + 40);
+    TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)n.delivered.size());
   }
 }
 
@@ -1124,7 +1176,139 @@ static void test_resync_acks_are_idempotent() {
   TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
 }
 
-// 10. Both ends reset: the receiver baselines on first contact again
+// 9 (PIN, known limitation — protocol.md §5.4 residual). Inside W of
+// the peer's cum the resync keeps or re-keys SEQs WITHOUT the slot
+// wipe (the wipe needs the fragment >= W behind rcv_cum): leftover
+// partial slots above the cum share SEQs with the fresh frames and
+// merge or substitute. Characterisation: pins today's behaviour
+// exactly, merged frames and silent counters included.
+static void test_sender_reset_without_wipe_band() {
+  static uint8_t f[500];
+  // --- cum 5, 3 frames queued (the first one 3 fragments), a leftover
+  // cnt-3 partial at 6: the foreign ACK re-keys frame 1 to SEQ 6, whose
+  // slot already holds the old fragment 0. Fragment 0 arrives as a DUP
+  // (old bytes kept), fragments 1..2 store fresh: frame 1 delivers as
+  // the old fragment 0 plus its own fragments 1 and 2. No counter moves.
+  {
+    TwoNode n;
+    n.init();
+    plantCum(n, 5);
+    const uint8_t dirty[4] = {0xB1, 0xB2, 0xB3, 0xB4};
+    uint8_t wire[16];
+    const size_t w = mkFrag(6, 0, 3, dirty, 4, wire, sizeof(wire));
+    TEST_ASSERT_TRUE(n.ta.send(wire, w));     // leftover partial slot 6
+    n.step(1);
+    n.ta.onFrame(nullptr, nullptr);           // its ACKs never reach the
+    n.ta.pump();                              // pre-reboot sender
+    n.ta.onFrame(twoNodeFeedA, &n);
+    n.sa.begin(&n.ta, n.curT);
+    for (size_t i = 0; i < 500; ++i) f[i] = (uint8_t)(i * 3 + 1);
+    f[0] = 71;
+    TEST_ASSERT_TRUE(n.sa.tx(f, 500, n.curT));  // 3 fragments
+    f[0] = 72;
+    TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    f[0] = 73;
+    TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    n.run(n.curT, n.curT + 400);
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
+    TEST_ASSERT_EQUAL_UINT32(500, (uint32_t)n.delivered[1].size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(dirty, n.delivered[1].data(), 4);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f + 246, n.delivered[1].data() + 246, 254);
+    f[0] = 72;
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[2].data(), 20);
+    f[0] = 73;
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[3].data(), 20);
+    TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+    TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
+  }
+  // --- cum 6, 8 frames queued (frame 7 is 2 fragments), a leftover
+  // cnt-2 partial at 7: the ACK cum 6 is NOT foreign (the cum is within
+  // the allocation), so frames 1..6 retire as delivered without being
+  // delivered; frames 7..8 are accepted positionally: frame 7 delivers
+  // merged (old fragment 0 bytes + fragment 1 behind the 4-byte
+  // fragSize the leftover taught), frame 8 alone is correct.
+  {
+    TwoNode n;
+    n.init();
+    plantCum(n, 6);
+    const uint8_t dirty[4] = {0xC1, 0xC2, 0xC3, 0xC4};
+    static uint8_t g[300];
+    for (size_t i = 0; i < 300; ++i) g[i] = (uint8_t)(i * 7 + 5);
+    uint8_t wire[16];
+    const size_t w = mkFrag(7, 0, 2, dirty, 4, wire, sizeof(wire));
+    TEST_ASSERT_TRUE(n.ta.send(wire, w));     // leftover partial slot 7
+    n.step(1);
+    n.ta.onFrame(nullptr, nullptr);
+    n.ta.pump();
+    n.ta.onFrame(twoNodeFeedA, &n);
+    n.sa.begin(&n.ta, n.curT);
+    for (int i = 1; i < 20; ++i) f[i] = (uint8_t)(i * 7 + 3);
+    for (int i = 0; i < 8; ++i) {
+      if (i == 6) {
+        TEST_ASSERT_TRUE(n.sa.tx(g, 300, n.curT));  // frame 7: 2 fragments
+      } else {
+        f[0] = (uint8_t)(80 + i);
+        TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+      }
+    }
+    n.run(n.curT, n.curT + 400);
+    TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
+    TEST_ASSERT_EQUAL_UINT32(58, (uint32_t)n.delivered[1].size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(dirty, n.delivered[1].data(), 4);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(g + 246, n.delivered[1].data() + 4, 54);
+    f[0] = 87;
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[2].data(), 20);
+    TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+    TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
+  }
+}
+
+// 10 (FIX). A frame that was STARTED before a re-key had its fragments
+// counted by startFrame_; re-starting it after the re-key must not
+// count them a second time (9 fragments reported 18 pre-fix).
+static void test_rekey_tx_frags_counted_once() {
+  TwoNode n;
+  n.init();
+  plantCum(n, 20000);
+  n.sa.begin(&n.ta, n.curT);
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 3 + 1);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 300, n.curT));  // seq 1: 2 fragments, started
+  TEST_ASSERT_EQUAL_UINT32(2, n.sa.stats().txFrags);
+  n.run(n.curT, n.curT + 400);                // resync re-keys and re-starts
+  TEST_ASSERT_EQUAL_UINT32(2, n.sa.stats().txFrags);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1].data(), 300);
+}
+
+// 11 (PIN). ACKs that arrive before the session's first allocation are
+// ignored: they must not set lastCum_ (which would disarm the resync
+// and retire the fresh SEQs as delivered). Two leftover ACK(20) first,
+// then 8 frames — all delivered.
+static void test_ack_before_first_allocation_is_ignored() {
+  TwoNode n;
+  n.init();
+  plantCum(n, 20);
+  uint8_t ack[8];
+  const size_t an = flr::l2EncodeAck(20, 0, ack, sizeof(ack));
+  n.sa.onPdu(ack, an, 1);                     // leftover ACK(20) ...
+  n.sa.onPdu(ack, an, 2);                     // ... twice, no tx() yet
+  static uint8_t f[20];
+  for (int i = 1; i < 20; ++i) f[i] = (uint8_t)(i * 5 + 1);
+  for (int i = 0; i < 8; ++i) {
+    f[0] = (uint8_t)(60 + i);
+    TEST_ASSERT_TRUE(n.sa.tx(f, 20, n.curT));
+    n.run(n.curT, n.curT + 40);
+  }
+  TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)n.delivered.size());
+  for (int i = 0; i < 8; ++i) {
+    f[0] = (uint8_t)(60 + i);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1 + i].data(), 20);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+}
+
+// 12. Both ends reset: the receiver baselines on first contact again
 // and the fresh numbering flows (3 frames delivered).
 static void test_both_reset() {
   TwoNode n;
@@ -1152,9 +1336,36 @@ static void test_both_reset() {
   TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
 }
 
-// 11. A lost FINAL cumulative ACK must not drop a delivered frame: the
+// 13. A lost FINAL cumulative ACK must not drop a delivered frame: the
 // retransmission is stale at the receiver, and the re-ACK it triggers
 // retires the frame instead of burning the ladder to DROPPED (P-32).
+// The recovery is bounded: one retry per fragment, and for a
+// 3-fragment frame exactly 3 RETRY fragments and 3 re-ACKs.
+static int retryFragCount(const std::vector<std::vector<uint8_t>>& rx,
+                          uint16_t seq) {
+  int hits = 0;
+  for (auto& p : rx) {
+    flr::L2Pdu h; const uint8_t* pl; size_t pn;
+    if (flr::l2Decode(p.data(), p.size(), &h, &pl, &pn) &&
+        h.ftype == flr::L2_DATA_FRAG && h.seq == seq &&
+        (h.flags & flr::L2_FLAG_RETRY) != 0)
+      ++hits;
+  }
+  return hits;
+}
+
+static int ackCumCount(const std::vector<std::vector<uint8_t>>& rx,
+                       uint16_t cum) {
+  int hits = 0;
+  for (auto& p : rx) {
+    flr::L2Pdu h; const uint8_t* pl; size_t pn;
+    if (flr::l2Decode(p.data(), p.size(), &h, &pl, &pn) &&
+        h.ftype == flr::L2_ACK && h.seq == cum)
+      ++hits;
+  }
+  return hits;
+}
+
 static void test_lost_final_ack_does_not_drop_the_frame() {
   TwoNode n;
   n.init();
@@ -1172,9 +1383,28 @@ static void test_lost_final_ack_does_not_drop_the_frame() {
     TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
     TEST_ASSERT_TRUE(sawAckCum(n.saRx, (uint16_t)(i + 1)));
   }
+  // Upper bound: the recovery cost exactly one retry per frame.
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(3, n.sa.stats().txRetries);
   TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
   TEST_ASSERT_EQUAL_UINT32(3, n.sb.stats().rxDelivered);  // each once
   TEST_ASSERT_GREATER_OR_EQUAL_UINT32(3, n.sa.stats().txRetries);
+  // A 3-fragment frame whose final ACK is lost: all three fragments go
+  // out once as RETRY, three re-ACKs come back, nothing drops.
+  static uint8_t g[500];
+  for (size_t i = 0; i < 500; ++i) g[i] = (uint8_t)(i ^ 0x5B);
+  TEST_ASSERT_TRUE(n.sa.tx(g, 500, n.curT));    // seq 4: 3 fragments
+  n.step(n.curT + 1);
+  TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
+  n.ta.onFrame(nullptr, nullptr);               // the final ACK is lost
+  n.ta.pump();
+  n.ta.onFrame(twoNodeFeedA, &n);
+  n.run(n.curT, n.curT + 2000);
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+  TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(g, n.delivered[3].data(), 500);
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)retryFragCount(n.sbRx, 4));
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)ackCumCount(n.saRx, 4));
+  TEST_ASSERT_EQUAL_UINT32(6, n.sa.stats().txRetries);  // 3 + 3, bounded
 }
 
 int main() {
@@ -1214,6 +1444,9 @@ int main() {
   RUN_TEST(test_stale_and_overflow_retry_are_reacked);
   RUN_TEST(test_reset_into_dirty_window);
   RUN_TEST(test_resync_acks_are_idempotent);
+  RUN_TEST(test_sender_reset_without_wipe_band);
+  RUN_TEST(test_rekey_tx_frags_counted_once);
+  RUN_TEST(test_ack_before_first_allocation_is_ignored);
   RUN_TEST(test_both_reset);
   RUN_TEST(test_lost_final_ack_does_not_drop_the_frame);
   return UNITY_END();

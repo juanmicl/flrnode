@@ -252,10 +252,13 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
 - Delivery: when a slot completes (all bits set), the L3 frame is passed
   up, `rcv_cum` advances past all contiguous complete slots.
 - **Dedup is purely positional**: SEQ ≤ rcv_cum → stale, drop silently
-  (`stale++`). Duplicate fragment within a slot → merge idempotently
+  (`stale++`; unless RETRY — the §5.4 resync re-ACKs it, still counted).
+  Duplicate fragment within a slot → merge idempotently
   (OR the bit), re-ACK. No time-based caches exist in this protocol.
 - SEQ > rcv_cum+8 → outside window → drop (`window_overflow++`) and send
-  NAK with empty payload (signals the sender it is ahead).
+  NAK with empty payload (signals the sender it is ahead); unless RETRY —
+  the §5.4 resync answers an OVERFLOW+RETRY fragment with an ACK and the
+  slot wipe instead.
 - Wrap-around comparison is modular over 65536; SEQ 0 is skipped by
   senders to keep the "stale ⇔ SEQ ≤ rcv_cum" test unambiguous at boot
   (rcv_cum initializes to 0).
@@ -294,6 +297,9 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
     unblocks the backlog) and then:
     - if the cum lies within W of F (`1 ≤ (F - N) mod 65536 ≤ W`, the
       wrap band), it KEEPS its SEQs and retires by the ACK as usual;
+      frames now beyond the receiver's window edge (modular distance
+      from the accepted cum > W — they wrap far below the peer's cum)
+      are held unstarted and never put on air until the cum advances;
     - otherwise it re-keys every window frame in place, oldest
       allocation first: a fresh SEQ each (allocation resumes from N);
       per frame the retry counts, covered bits, last-send times,
@@ -304,13 +310,37 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
       after the peer's turnaround — the resync ACK is a peer
       transmission.
     Backlog frames need nothing: they promote with the next fresh SEQs
-    once the accepted cum unblocks allocation.
+    once the accepted cum unblocks allocation. The same hold applies to
+    re-keyed frames that land beyond the receiver's window edge (the
+    8th frame at cum 65528 sits at distance 9 until the cum reaches
+    65535): the start condition never starts a frame beyond
+    `cumulative_ack + W`.
   - Residuals (documented, not fixed; the complete cure is a reserved
-    "fresh sender" flag bit in B0): with cum ≤ W, frames the fresh
-    numbering places at or below the peer's cum are retired as
-    delivered without being delivered (their content is lost); at
-    cum = 65529 the wrap band keeps SEQs whose frames overflow the
-    receiver's window edge, and those frames are lost.
+    "fresh sender" flag bit in B0):
+    - Low cum, retire-as-delivered: with cum ≤ W, frames the fresh
+      numbering places at or below the peer's cum are retired as
+      delivered without being delivered (their content is lost).
+    - Low cum, re-key without a wipe: the slot wipe needs the fragment
+      at least W behind `rcv_cum`; inside that band the sender keeps or
+      re-keys SEQs onto `rcv_cum+1…` — exactly where leftover partial
+      slots of the pre-reset sender sit (a reboot under 5 s with frames
+      in flight). Such frames share SEQs with those slots and merge or
+      get substituted (observed: a 3-fragment frame delivering as the
+      old fragment 0 plus its own fragments 1 and 2). Typical traffic:
+      a young link — the receiver has delivered only a handful of
+      frames since its boot — where the sender reboots alone with
+      partial frames in flight. No counter moves.
+    - Wrap-band tail: after a wrap-band resync the fresh frames beyond
+      the receiver's window edge are held unstarted; they deliver only
+      after the cum advances, which at the wrap edge waits for the
+      receiver's `T_slot_gc` GC-advance — up to 5 s.
+    - Rare ordering residual: a tick-side GC-advance ACK that reaches a
+      rebooted sender before its first RETRY triggers the foreign-ACK
+      resync without the receiver ever seeing a far-behind fragment —
+      the slot wipe never runs, with the same merge exposure as above.
+  - The slot wipe ALWAYS fires for an OVERFLOW + RETRY fragment (a live
+    sender is never ahead of the window), and for a STALE + RETRY
+    fragment from W behind `rcv_cum` on.
 
 ### 5.5 Flow & error accounting (mandatory counters)
 
@@ -548,10 +578,10 @@ test/test_hdlc_golden/golden/)
 | P-04| Single-fragment frame, happy path                      | delivered, ACK advances |
 | P-05| 5-fragment frame, reverse order                        | delivered via NAK + reorder |
 | P-06| Duplicate fragment                                     | idempotent, re-ACK, `rx_dups++` |
-| P-07| Stale seq (≤ rcv_cum)                                  | silent drop, `rx_stale++` |
+| P-07| Stale seq (≤ rcv_cum), no RETRY | silent drop, `rx_stale++`; RETRY-marked: re-ACK (P-32, §5.4), still counted |
 | P-08| Gap mid-window                                        | NAK lists exact missing mask |
 | P-09| Retry exhaustion (5×)                                 | DROPPED, event emitted |
-| P-10| Window overflow (seq > rcv_cum+8)                     | drop + empty NAK |
+| P-10| Window overflow (seq > rcv_cum+8), no RETRY | drop + empty NAK; RETRY-marked: ACK + slot wipe (P-32, §5.4), still counted |
 | P-11| SEQ wrap (65535 → 2)                                  | no stall, positional test correct |
 | P-12| Two peers interleaved                                 | independent slots/counters |
 | P-13| frag_cnt mismatch across same SEQ                     | newer cnt wins, re-fragment state reset, `meta_conflict++` |

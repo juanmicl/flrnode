@@ -44,9 +44,11 @@ class Reassembler {
   // GC-advance (section 6 amendment) and delivery pass.
   void tick(uint32_t nowMs);
   // Context: pump (from ArqSession.onPdu). Blocking: O(1) + one
-  // memcpy. Outcome per section 5.4: STALE (absorb silently),
-  // ACCEPTED (stored; may still be incomplete), OVERFLOW (outside the
-  // POST-baseline window; caller emits empty NAK), META_CONFLICT
+  // memcpy. Outcome per section 5.4: STALE (absorb silently, unless
+  // RETRY — then the caller re-ACKs and, from W behind rcv_cum on,
+  // wipes the slots first), ACCEPTED (stored; may still be incomplete),
+  // OVERFLOW (outside the POST-baseline window; caller emits empty NAK,
+  // or on RETRY an ACK with the slot wipe), META_CONFLICT
   // (arriving fragmentation won; slot reset; caller counts).
   // Pre-baseline (rebooting receiver) nothing overflows: the first
   // completion baselines rcvCum wherever the live sender is.
