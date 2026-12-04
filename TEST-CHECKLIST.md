@@ -165,15 +165,14 @@ root-caused.
 
 ## Step 3: bridge pair over FLRC
 
-Status 2026-12-04: PASS on the bench (agent-run, owner present, commit
-3111dc9, two T3S3 with antennas, about 2 m indoors). `flrn test`:
-50/50 in each direction at 260, 520 and 1040 kbps. `-n 255`: 255/255 in
-each direction at 260. `tx_window_overflow`, `o_dropped` and `nak_sent`
-are 0 everywhere. One residual per run of 50: a lost final ACK leaves
-`tx_retries 5`, `tx_dropped 1` and `rx_stale 5` although the frame
-arrived (its retransmissions are stale and stay silent), about 1 send
-in 100 stalls for 1.4 s. Fix pending (STATUS.md). Still to run here:
-the sender-alone reboot, once its fix is flashed.
+Status 2026-12-04: PASS on the bench with the final firmware ba6b9b4
+(agent-run, owner present; two T3S3 with antennas, about 2 m indoors).
+`flrn test`: 50/50 in each direction at 260, 520 and 1040 kbps.
+`-n 255`: 255/255 in each direction at 260. The sender-alone reboot
+below passes in both directions (20/20 after the reboot). `tx_dropped`,
+`tx_window_overflow` and `o_dropped` are 0 in every run: a frame whose
+final ACK is lost is retransmitted once and answered. With 3111dc9 the
+same step passed with one false drop per 50 frames.
 
 Flash BOTH boards with the bridge (one at a time):
 
@@ -257,12 +256,16 @@ Part 3 matrix; anomalies shape Part 2 instead).
   link drains them: there is no flow control on the serial link and the
   ARQ window holds 8 frames, so pace whatever writes to the bridge.
 - One node was reset or power-cycled on its own and nothing it sends
-  gets through from then on → known limitation on both tiers: a sender
+  gets through from then on → firmware older than ba6b9b4: a sender
   that reboots restarts its sequence numbers, the receiver discards
   them as old, and the sender's window waits for an ACK that never
   comes (`tx_window_overflow` on the sender, `rx_stale` climbing on the
-  receiver). Reset the RECEIVER first, then the sender. Fix pending
-  (STATUS.md).
+  receiver). Workaround: reset the RECEIVER first, then the sender.
+  Since ba6b9b4 the direction recovers by itself (bench: 20/20 after a
+  lone reboot, both directions). Two documented residuals remain
+  (protocol.md section 5.4): right after a reset that leaves the
+  peer's cum at 8 or less, the frames numbered at or below it are
+  lost; and at cum 65529.
 - `t3s3_diag` transmits without the LBT check: a bench-only exception
   (docs/compliance.md), never a product build.
 - esptool stops at the stub handshake on one board → upload with

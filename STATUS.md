@@ -454,3 +454,31 @@ hardware):
   the original sender's receiver not being settled that soon after its
   own transmission, or the quick RX-to-TX switch at the replier. The
   bridge has the same signature (about 1 lost final ACK in 100 sends).
+- 2026-12-04 (bench, the final firmware ba6b9b4; same setup): the
+  whole pass PASSES. `flrn test`: 50/50 each way at 260, 520 and 1040
+  kbps; `-n 255`: 255/255 each way at 260. Sender-alone reboot (the
+  receiver left untouched with its port held open; 20 frames before
+  and 20 after): PASS in both directions; the receiver's `rx_stale`
+  (8 and 5) shows it kept its state, sender `tx_dropped` 0. `tx_dropped`
+  is 0 in every run: a lost final ACK no longer ends in a drop. Gate
+  counters, sender and receiver side of the first run: tx_retries
+  12/5 at 260, 9/2 at 520, 5/10 at 1040; `tx_window_overflow` and
+  `o_dropped` 0.
+  Throughput with ba6b9b4 (same frame set, A -> B, 8 in flight), the
+  3111dc9 reference in brackets:
+
+  | rate kbps | 255 frames in | goodput            | tx_retries | tx_dropped | airtime  |
+  | 260       | 7.87 s [8.87] | 51.6 [45.8] kb/s   | 103 [45]   | 0 [3]      | 2904 ms  |
+  | 520       | 4.28 s [5.50] | 94.9 [73.8] kb/s   | 20 [17]    | 0 [1]      | 1272 ms  |
+  | 1040      | 3.39 s [7.85] | 119.9 [51.8] kb/s  | 6 [46]     | 0 [3]      | 647 ms   |
+
+  Delivered 255/255 at each rate, and goodput now grows with the rate.
+  Median latency per frame is unchanged (8 B 3.5 ms to 512 B 49 ms at
+  260; 3.0 to 29.5 ms at 520; 2.9 to 24.8 ms at 1040); the slow
+  outliers are at most 157 ms, no longer 1.2 s. Air time is 37%, 30%
+  and 19% of the capture: the rest is turnaround. At 260 kbps this
+  run retransmitted more than the reference (103 against 45;
+  `rx_stale` 67, `ack_sent` 327): a frame whose final ACK is lost is
+  now sent once more and answered, so the count follows the reply loss
+  of the moment, which the ping-pong entry above shows is not
+  settled. Boards left at 260 kbps with the bridge firmware.

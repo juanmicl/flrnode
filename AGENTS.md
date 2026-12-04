@@ -197,11 +197,12 @@ static files). Add boards to the manifest, not to the code.
       gates pending: TEST-CHECKLIST.md).
 - [ ] M4 FLRC transport (needs SX1280 hardware): fragmentation/ARQ,
       benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m. Bench
-      2026-12-04: the bridge pair gate PASSES at 260, 520 and 1040 kbps
-      (about 2 m indoors); the ping-pong acceptance (>= 99% round trip)
-      FAILED that day with 98.8%, after 1000/1000 and 993/1000 on
-      2026-11-24. Open: that loss on quick replies, the walk test and
-      the benchmark matrix (STATUS.md).
+      2026-12-04: the bridge pair gate PASSES at 260, 520 and 1040
+      kbps (about 2 m indoors) and a sender that reboots alone
+      resyncs (20/20 after the reboot); the ping-pong acceptance
+      (>= 99% round trip) FAILED that day with 98.8%, after 1000/1000
+      and 993/1000 on 2026-11-24. Open: that loss on quick replies,
+      the walk test and the benchmark matrix (STATUS.md).
 - [ ] M5 Web flasher + launch assets (README ES/EN, GIF, benchmark table).
 
 When a milestone needs physical hardware, write the exact steps in
@@ -237,11 +238,12 @@ into STATUS.md.
   burst hides them behind ARQ retries. Then repeat with several frames
   in flight: single frames hide queueing bugs (bench 2026-11-25: 360 of
   360 one at a time, 47 of 50 with eight in flight).
-- Every bench procedure resets both boards, which hides a known
-  limitation: a node that reboots alone on the sending side wedges that
-  direction until the receiver is reset and then the sender. Exercise
-  it on purpose before calling a flow robust (STATUS.md, protocol.md
-  section 5.4).
+- Every bench procedure used to reset both boards, which hid a wedge:
+  a node that rebooted alone on the sending side wedged that direction
+  until the receiver was reset and then the sender (fixed 2026-12-04,
+  protocol.md section 5.4; two residuals are documented there).
+  Exercise a lone reboot on purpose before calling a flow robust
+  (TEST-CHECKLIST step 3 has the procedure).
 
 ## Benchmarks format (docs/benchmarks.md)
 
