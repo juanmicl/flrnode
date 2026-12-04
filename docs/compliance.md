@@ -58,12 +58,28 @@ ETSI EN 300 328 / EU decision 2021/1067.
   interpolation, EN 300 328 adaptive-equipment basis): −63 dBm @
   10 mW, −67 @ 25 mW, −70 @ 50 mW, −73 @ 100 mW; our 12 dBm ≈
   17.8 mW EIRP basis lands between the 10 and 25 mW points → −66 dBm.
+- Exception, bench only: the `t3s3_diag` PlatformIO env
+  (`firmware/src/diag_app.cpp`) transmits without the LBT check, so
+  radio defects can be measured in isolation (TX test, back-to-back
+  burst, echo). It is not a product build: never put it in a release
+  image or in the web flasher manifest. Power stays clamped to 0-12 dBm
+  and frequency to 2400-2483 MHz; use it only on the bench, with
+  antennas fitted.
 - FLRC hardware basis (M4, owner-confirmed): bench pair is the
   LilyGO T3S3 "SX1280 2.4G Without PA" variant — no RF switch on the
   board, no `setRfSwitchPins` in firmware (that call belongs to the
   PA variant only, RadioLib issue #1488). TX power stays ≤ 12 dBm
   conducted; the variant is chosen at build time, not auto-detected
   (TEST-CHECKLIST M4 step 0 verifies the board marking).
+- FLRC policy constants (bench 2026-11-24/25, two T3S3). Not
+  RF-affecting under the review rule below; recorded here because they
+  live in `core/flrc_policy.h`. Preamble 32 bits: 16 bits lost about 1%
+  of the packets at a freshly re-armed receiver. Minimum frame 6 bytes:
+  the SX1280 stores no shorter FLRC payload, so L2 pads its short PDUs
+  on this tier (protocol.md sections 5-6). Turnaround hold 2 ms between
+  the fragments of a frame, plus one frame in transit at a time and a
+  3 ms wait after an ACK or NAK: the far end is deaf while it processes
+  a packet and re-arms its receiver (protocol.md section 7.2).
 
 ## Channel plan
 

@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   firmware:
-    name: Firmware (native tests + 6 board builds)
+    name: Firmware (native tests + board builds)
     runs-on: ubuntu-latest
     defaults:
       run:

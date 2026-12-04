@@ -10,7 +10,8 @@ Living state. Update after each session (AGENTS.md).
       hardware results below)
 - [ ] M3 flrn CLI + host installer — CODE COMPLETE; awaiting gates
       (TEST-CHECKLIST.md phases; owner twine upload)
-- [ ] M4 FLRC transport + benchmarks
+- [ ] M4 FLRC transport + benchmarks (bring-up on the bench done
+       2026-12-04; walk test and benchmark matrix pending)
 - [ ] M5 Web flasher + launch
 
 ## M1 amendments
@@ -277,3 +278,146 @@ hardware):
   step 4 — second USB-C data cable or a battery; antennas on both
   boards before any TX; with two CDC boards attached, tell them apart
   by the boot-line sid (bare `flrn scan` lists CH340 ports only).
+- 2026-11-24/25 (M4 bench, the pair; agent-run on real hardware at the
+  owner's request, owner present): two T3S3 "Without PA" (A
+  AC:27:6E:CD:5A:C4, B AC:27:6E:CD:5B:D0) at least 2 m apart, antennas
+  on both, 12 dBm, 2440 MHz, 260 kbps unless noted, RSSI -49..-58 dBm.
+  The session crossed midnight: a date in a code comment is the day of
+  that measurement. Each finding was isolated on the hardware before
+  its fix (diag app `t3s3_diag`, then one frame at a time):
+  1. The DIO1 ISR called RadioLib: its SPI busy-waits call yield() =
+     vPortYield() and panic from an ISR ("stack overflow in task
+     loopTask" on the first TX_DONE). The ISR now only latches a flag
+     and pump() does the radio work (b2b694e).
+  2. A good FLRC packet raises RX_DONE alone (flags 0x0002);
+     HEADER_VALID never appears. Requiring it dropped every valid
+     frame in silence (b2b694e).
+  3. Preamble 16 -> 32 bits (de71719): pong loss went from 8-15 per
+     1000 pings to 0 and 7 in two runs. Ping-pong after 1-3: pings
+     1000/1000, pongs 1000/1000 and 993/1000, RTT p50 4 ms, send_fail
+     0.
+  4. Bridge pair: `flrn test` delivered 1 of 50. Two RadioLib/SX1280
+     behaviours, both read out of the chip's data buffer with the diag
+     app: (a) TX staging writes the sent length into the packet-length
+     field and startReceive() leaves it, so a frame longer than the
+     last TX was announced (RX_DONE, right length, RSSI) but never
+     stored; (b) FLRC payloads under 6 bytes are never stored, and the
+     ACK, the empty NAK and a 1-byte last fragment are 4, 4 and 5
+     bytes. Fixes: RX length restored on every re-arm and
+     `kFlrcMinFrame` (088cc2a); L2 pads the ACK and the empty NAK to
+     6 B and reshapes a 1-byte tail on transports whose
+     `minFrameLen()` is above 4 (4df2831). ESP-NOW on-air bytes are
+     unchanged (pinned by tests); its bridge was not re-run on
+     hardware.
+  5. `flrn test` printed PASS with exit 0 on that 1 of 50: the verdict
+     allowed losses. It now requires every frame back, in order and
+     unchanged (29203ad).
+  6. ESP32 serial RX buffer (driver default 256 B): a 300 B frame never
+     reached ARQ and a 400 B frame arrived as 286 B. Now 2048 B
+     (e30c06e); frames of 124..512 B arrive intact.
+  7. Turnaround race: the receiver is deaf for about 2-2.5 ms after a
+     frame (packet read + RX re-arm in loop context) and the sender
+     started its next frame about 2 ms after its TX_DONE. Sweep over
+     21 multi-fragment frames (46 fragment transitions), one frame at
+     a time, hold after TX 0 / 1 / 2 / 4 ms: frames needing a NAK
+     round 8 / 0 / 0 / 0, tx_retries 26 / 0 / 0 / 0. With no hold one
+     frame was lost for more than 10 s in one run (a retransmitted
+     fragment is lost the same way). Hold set to 2 ms, TX start only
+     (b3b0f93). After it, 36 frames one at a time (18 each direction):
+     36/36 delivered, medians 124 B 12.6 ms, 246 B 19.2, 247 B 22.7,
+     300 B 25.3, 400 B 34.0, 493 B 44, 512 B 43; one NAK round. A
+     longer run of the same kind, 180 frames each direction (840
+     fragment transitions): 360/360 delivered, medians unchanged (124 B
+     12.6 ms to 512 B 42.8 ms), 3 frames needed a recovery round, 0.4%
+     per transition, consistent with the residual loss ping-pong showed
+     (not separated from a frame-boundary race of the one-at-a-time
+     host). Before the hold 8 of these 21 frames (38%) needed one.
+  8. Bench notes: both boards share VID/PID, so flash by the
+     /dev/serial/by-id path and with
+     PLATFORMIO_UPLOAD_FLAGS="--no-stub"; the trace lines of an
+     FLR_M1_VERBOSE build share the port with the HDLC output, so
+     latency is measured with the normal build. The local bench tools
+     (not versioned) are in docs/internal/bench/: `m4_bench.py` runs
+     the whole pass (flash, gate both ways, soak of 255, rates 520 and
+     1040, restore 260, sender-alone reboot); it needs a venv with
+     flrn installed editable and pyserial.
+  9. Flows, not only frames: with up to 8 frames in flight the same
+     pair delivered 47 of 50 with tx_retries 150-202 and the run never
+     finishing in 60 s (a lean host reader gave the same, so not the
+     host). Cause, from the code: the ARQ hands every fragment of every
+     frame to the radio queue at once and stamps the 60 ms retry timer
+     at queueing; the FLRC queue holds 8 PDUs and each occupies the
+     radio for 8-13 ms, so fragments beyond the queue were never sent
+     until a retry and the
+     rest went on air after their timer. With one frame in transit
+     (host-paced): 50/50, 0 retries, 0 NAKs, 1.15 s. ESP-NOW (1-2 ms
+     per PDU) never showed it. Fix: ArqSession keeps frames pending
+     until the transport may take them (`maxInFlight()`, FLRC 1) and
+     waits `peerTurnaroundMs()` (FLRC 3 ms) after an ACK or NAK, the
+     receiver being deaf right after it transmits (3cbd822 declares
+     the two limits, 3111dc9 implements the pacing). Native tests only
+     so far: the pipelined gate on the pair is PENDING
+     (TEST-CHECKLIST step 3).
+  10. Frame boundary, measured with pairs of frames: at a 2 ms
+     transport hold the second frame needed a retry in 27 of 40 pairs
+     of 100 B (1 of 40 at 3 ms, none from 4 ms); two 246 B frames: 10
+     of 10 at 2 ms, none from 3 ms. Trace: the receiver finishes its
+     ACK about 3 ms after the frame and is deaf again right after it;
+     the sender started the next frame at about 3 ms. Hence the pacing
+     in item 9 lives in the ARQ and the transport hold stays at 2 ms
+     (fragment to fragment).
+  11. Serial output: the CDC TX buffer was 256 B too. Periodic stats
+     lines on a port nobody read made Serial.write() wait up to 100 ms
+     with the radio loop stopped, and frames the ARQ had delivered were
+     dropped in the bridge output ring (`o_dropped` 1036 and 518 bytes
+     in one gate run). TX buffer 2048 B (d6bf214); `flrn test` drains
+     the sender's port (29fdfac); since 4673ec8 a short serial write is
+     counted as dropped output.
+  12. Independent review of 8c72279..b3b0f93 plus the working tree
+     (read-only oracle lane): no Critical defect from the diff; L2
+     budget math, padding, IRQ latch and the regulatory constants
+     checked correct. Found: the pre-existing wedge on both tiers (a
+     sender that reboots alone restarts its sequence numbers, the
+     receiver discards the frames as stale, and that direction stays
+     wedged until the receiver is reset and then the sender; reproduced
+     natively; every bench procedure resets both boards, so it never
+     showed), the frame-boundary collision of item 10, four small
+     transport defects (RX lengths 1..5 pushed although never stored, a
+     failed startTransmit left RX un-armed, airtime truncated per TX,
+     short sink writes uncounted) and that t3s3_diag transmits without
+     LBT (now a bench-only exception in compliance.md).
+  Environment during the runs: Bluetooth headphones connected to the
+  PC and a WiFi network on channel 1 nearby.
+- 2026-12-04 (resumed, boards disconnected): committed what the
+  2026-11-25 session left in the tree: the transport side of the
+  pacing and the four review fixes (3cbd822, 4673ec8) and the ARQ
+  sender pacing (3111dc9). Counts: native 136 in 13 suites,
+  native_flrc 40 in 4 suites, 12 envs build, pytest 69. Two more
+  findings from that session's work: a transport hold of 4 ms or more
+  was needed at a frame boundary when the next frame was already
+  queued (the receiver is deaf again right after its ACK), which is
+  why the pacing lives in the ARQ; and a lost final ACK made the
+  sender mark a delivered frame DROPPED (its retransmissions are
+  stale and stayed silent). An independent design review rejected a
+  first proposal for the sender-reboot wedge of item 12 (it fired on
+  every normal full ACK and covered half the SEQ space) and produced a
+  corrected one; that fix also answers a RETRY retransmission of a
+  frame the receiver already has, which closes the lost-ACK case. It
+  is being implemented with native tests. The pipelined gate passed
+  later the same day (next entry); the bench tools are in
+  docs/internal/bench/ (`m4_bench.py`, `rates.py`).
+- 2026-12-04 (bench, the pair; agent-run on real hardware, owner
+  present, antennas on both, about 2 m indoors, firmware 3111dc9): the
+  pipelined gate PASSES. `flrn test`: 50/50 in order and unchanged in
+  each direction at 260, 520 and 1040 kbps. `flrn test -n 255`:
+  255/255 in each direction at 260. `tx_window_overflow`,
+  `o_dropped` and `nak_sent` are 0 in every run. Airtime for the 110
+  fragments of 50 frames: 506 ms at 260 kbps, 253 at 520, 130 at 1040.
+  RSSI -48..-56 dBm. Residual, once per run of 50 frames in one
+  direction: a lost final ACK leaves `tx_retries 5`, `tx_dropped 1`
+  and `rx_stale 5` although the frame arrived, because the
+  retransmissions are stale and stay silent: about 1 send in 100
+  stalls for 1.4 s and is counted as dropped. The sender-reboot fix
+  being implemented answers a RETRY retransmission of a frame the
+  receiver already has, which is this case. Boards left at 260 kbps,
+  both reset. Still to run on the pair: the sender-alone reboot test.

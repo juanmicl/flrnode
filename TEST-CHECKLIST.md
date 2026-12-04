@@ -160,6 +160,16 @@ rtt p50/p95, send_fail, ring_overflow) into STATUS.md.
 
 ## Step 3: bridge pair over FLRC
 
+Status 2026-12-04: PASS on the bench (agent-run, owner present, commit
+3111dc9, two T3S3 with antennas, about 2 m indoors). `flrn test`:
+50/50 in each direction at 260, 520 and 1040 kbps. `-n 255`: 255/255 in
+each direction at 260. `tx_window_overflow`, `o_dropped` and `nak_sent`
+are 0 everywhere. One residual per run of 50: a lost final ACK leaves
+`tx_retries 5`, `tx_dropped 1` and `rx_stale 5` although the frame
+arrived (its retransmissions are stale and stay silent), about 1 send
+in 100 stalls for 1.4 s. Fix pending (STATUS.md). Still to run here:
+the sender-alone reboot, once its fix is flashed.
+
 Flash BOTH boards with the bridge (one at a time):
 
     pio run -e t3s3_bridge -t upload
@@ -178,6 +188,18 @@ Then, with rnsd stopped (M3 gate 2 rules):
     flrn stats /dev/ttyACM0        # 18-key table: o_dropped,
                                    # lbt_giveup, airtime_ms, rssi
     flrn test /dev/ttyACM0 /dev/ttyACM1     # PASS over FLRC
+    flrn test /dev/ttyACM1 /dev/ttyACM0     # PASS the other way too
+    flrn stats /dev/ttyACM0                 # after both: tx_retries a
+    flrn stats /dev/ttyACM1                 # few at most, tx_dropped,
+                                            # tx_window_overflow and
+                                            # o_dropped all 0
+    flrn test -n 255 /dev/ttyACM0 /dev/ttyACM1     # soak, same verdict
+
+Sender-alone reboot (do not reset the receiver): unplug and replug
+only the SENDER, wait for its boot line, then
+`flrn test <sender> <receiver>` -> PASS. The check is valid only if
+the receiver's stats kept counting across it: `rx_delivered` on the
+receiver must not be down to the test's own frames.
 
 Rate move + restore (boot-apply keys; CDC DTR reset may not reboot
 the board — if no fresh boot line follows a set, power-cycle that
@@ -209,11 +231,51 @@ Part 3 matrix; anomalies shape Part 2 instead).
   board carries a 4 MB flash chip and was flashed with a pre-fix 8 MB
   build. Reflash from the current platformio.ini (the t3s3 envs are
   4 MB; that image also boots on 8 MB boards).
-- Board freezes/wedges under traffic → suspect an ISR/loop SPI
-  collision on DIO1 (both contexts talk to the radio). The shipped
-  firmware clears TX flags inside the ISR (fc1956b); if a board was
-  flashed before that commit, reflash first. If it persists, paste
-  the last boot + stats lines into STATUS.md.
+- Boot loop `stack overflow in task loopTask` (or a Guru Meditation) on
+  the first TX, or a board that wedges under traffic → firmware older
+  than b2b694e: the DIO1 ISR called RadioLib, whose SPI busy-waits call
+  `yield()` and panic from an ISR. Reflash; if it persists on current
+  firmware, paste the last boot + stats lines into STATUS.md.
+- Nothing is received while the far end transmits → firmware older than
+  b2b694e on the receiving board: it required HEADER_VALID, which a good
+  FLRC packet never raises (flags 0x0002). Reflash.
+- Bridge pair delivers almost nothing, or only 1-fragment frames whose
+  ACK never comes back → firmware older than 4df2831 on either board:
+  the chip stores no payload under 6 bytes (the ACK is 4) and stored no
+  frame longer than the last TX. Reflash BOTH boards.
+- Frames above ~250 B arrive truncated or are never sent, while the air
+  counters look sane → firmware older than e30c06e: the 256 B serial RX
+  buffer. Reflash.
+- `flrn test` prints FAIL with `n/50` → believe it: before 29203ad it
+  printed PASS with 1 of 50 delivered. Read both stats tables. A high
+  `tx_window_overflow` means frames reached the bridge faster than the
+  link drains them: there is no flow control on the serial link and the
+  ARQ window holds 8 frames, so pace whatever writes to the bridge.
+- One node was reset or power-cycled on its own and nothing it sends
+  gets through from then on → known limitation on both tiers: a sender
+  that reboots restarts its sequence numbers, the receiver discards
+  them as old, and the sender's window waits for an ACK that never
+  comes (`tx_window_overflow` on the sender, `rx_stale` climbing on the
+  receiver). Reset the RECEIVER first, then the sender. Fix pending
+  (STATUS.md).
+- `t3s3_diag` transmits without the LBT check: a bench-only exception
+  (docs/compliance.md), never a product build.
+- esptool stops at the stub handshake on one board → upload with
+  `PLATFORMIO_UPLOAD_FLAGS="--no-stub"`. Flash by the
+  `/dev/serial/by-id/...` path: both boards share VID/PID and the
+  `ttyACM*` number swaps between re-plugs.
+- A board stays silent after a re-flash (no boot line, no bootloader
+  answer to the next upload) → manual download mode: unplug, hold BOOT,
+  plug in, flash, then press RST (it does not leave download mode by
+  itself).
+- After a DTR/RTS reset the CDC port drops a few ms late → a boot-line
+  reader must reopen on EIO (flrn's own probe path already does).
+- To isolate a radio defect from the bridge: `pio run -e t3s3_diag -t
+  upload --upload-port ...` (interactive bench tool, commands at the top
+  of `firmware/src/diag_app.cpp`; no transport, no HDLC), or a
+  `FLR_M1_VERBOSE` build for JSON traces. Hard-reset both boards before
+  each measurement, measure latency with the normal build, and reflash
+  the bridge afterwards.
 - Boot error with `"stage":"beginFLRC"` → wiring/pin or variant
   issue: re-check step 0 and the pin table (wiring.md).
 

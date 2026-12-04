@@ -1,8 +1,11 @@
 # AGENTS.md: FLRNode
 
 You are an AI coding agent working on FLRNode. This file is your single source
-of truth. Read it fully before touching code. Human handles all hardware;
-you handle code, tests, docs, and automation.
+of truth. Read it fully before touching code, and keep it current: when a
+change makes a statement here false, or the bench teaches you something
+the next agent needs, fix or add it in the same session. Human handles
+all hardware by default (see Bench rules); you handle code, tests, docs,
+and automation.
 
 ## Mission
 
@@ -32,17 +35,19 @@ transparent serial pipe, future Meshtastic 2.4G bridge.
 ```
 flrnode/
 ├── firmware/            # PlatformIO workspace (Arduino framework)
-│   ├── src/             # app entry, tasks
-│   ├── src/core/        # transport-agnostic: HDLC, buffers, stats, LBT
+│   ├── src/             # main.cpp entry, apps (bridge, ping/pong, diag_app)
+│   ├── src/core/        # transport-agnostic: HDLC, L2/ARQ, buffers, stats, LBT
 │   ├── src/transport/   # espnow_transport.cpp / flrc_transport.cpp
-│   ├── test/            # native unit tests (pio test -e native)
-│   └── platformio.ini   # envs: d1_mini, esp32_dev, t3s3, native
+│   ├── test/            # native tests: pio test -e native, -e native_flrc
+│   └── platformio.ini   # envs: d1_mini, esp32_dev, t3s3 (bridge/pinger/
+│                        #   ponger/diag), native, native_flrc
 ├── host/
 │   ├── flrn/            # Python CLI: config, stats, link test, installer
 │   └── reticulum.conf.example
-├── flasher/             # web flasher (esptool-js) — static site
-├── docs/                # wiring.md, compliance.md, benchmarks.md (ES/EN)
-├── scripts/             # hackrf_verify.py, link_test.sh, release.sh
+├── flasher/             # web flasher (esptool-js) — static site (M5; empty today)
+├── docs/                # protocol.md (normative), wiring.md, compliance.md,
+│                        #   host-setup.md; benchmarks.md and ES versions pending
+├── scripts/             # bridge_gate2.py, flrpong.py, bench_monitor.sh, install.sh
 ├── STATUS.md            # living state — UPDATE THIS after each session
 └── TEST-CHECKLIST.md    # hardware steps the human must run (you write these)
 ```
@@ -57,18 +62,30 @@ flrnode/
 
 - **Core is transport-agnostic.** Never leak transport specifics above the
   `Transport` interface (pure virtual: `begin`, `send(frame)`, `onFrame(cb)`,
-  `pump()`, `stats()`, plus the bridge-mode hook `takeSendFailed()` —
+  `pump()`, `stats()`; hooks with a default: `takeSendFailed()`,
+  `minFrameLen()`, `maxInFlight()`, `peerTurnaroundMs()` —
   `firmware/src/core/transport.h` is the normative definition).
 - **HDLC framing** exactly as RNS `SerialInterface` expects:
-  flag 0x7E, escape 0x7D (0x7E→0x7D 0x5E, 0x7D→0x7D 0x5D), CRC-16/XMODEM
-  appended before flag of next frame. Frame limit = transport MTU.
+  flag 0x7E, escape 0x7D (0x7E→0x7D 0x5E, 0x7D→0x7D 0x5D), NO FCS and no
+  inner type byte (amended at the M2 bench, 2026-09-28: RNS carries no
+  CRC here; integrity is RNS's end-to-end, reliability is the ARQ
+  layer). One L3 frame is 0-512 B, and a bridge must take a full frame
+  written in one serial burst (ESP32: size the driver RX buffer, 2048 B).
 - **MTU chain**: RNS default MTU 500 B → firmware fragments frames >
   transport MTU. ESP-NOW MTU = 250 B; FLRC MTU = 127 B. Reassembly +
-  dedup on RX.
+  dedup on RX. A transport may declare a minimum frame length
+  (`minFrameLen()`; FLRC 6 B): L2 pads or reshapes its PDUs below it,
+  never the transport (protocol.md sections 4-6). A slow half-duplex
+  transport also declares how many frames may be in transit and how
+  long the peer is deaf after transmitting (`maxInFlight()`,
+  `peerTurnaroundMs()`; FLRC: 1 frame, 3 ms). The ARQ honours both:
+  its retry timer counts from queueing, so a radio queue must never
+  hold more than it can put on air within T_retry.
 - **Fragmentation & ARQ**: `docs/protocol.md` is the normative spec (PDU
   format, window/ACK/NAK state machine, constants, conformance matrix
-  P-01..P-20). Implement from that spec only; do not re-derive formats
-  here. Golden vectors in test/golden/.
+  P-01..P-31). Implement from that spec only; do not re-derive formats
+  here. The native suites reference the matrix IDs; HDLC golden vectors
+  live in firmware/test/test_hdlc_golden/golden/.
 - **LBT before every TX** (RSSI threshold + random backoff 1-15 slots).
   This is a regulatory requirement (see compliance).
 - **Stats counters** on every layer (tx/rx frames/bytes, airtime ms, RSSI,
@@ -100,6 +117,27 @@ Band: 2400-2483.5 MHz, ETSI EN 300 328 / EU decision 2021/1067.
 ESP8266 quirks: single radio; fix WiFi channel before esp_now_init();
 encryption via esp_now_set_kok (PMK/LMK same as ESP32).
 
+SX1280 / RadioLib 8 quirks (bench-proven on the T3S3 pair, 2026-11-24/25;
+protocol.md section 7.2 has the details):
+
+- RadioLib is not ISR-safe on Arduino: its SPI busy-waits call `yield()`,
+  which panics from an ISR, and each SPI transaction heap-allocates.
+  The DIO1 ISR only latches a flag and `pump()` does the radio work.
+- A good FLRC packet raises RX_DONE alone (flags 0x0002); HEADER_VALID
+  never appears.
+- TX staging writes the sent length into the chip's packet-length field
+  and `startReceive()` leaves it there: restore variable length before
+  every RX re-arm, or frames longer than the last TX are announced but
+  never stored.
+- Payloads shorter than 6 bytes are never stored (hence
+  `kFlrcMinFrame`; the base ACK is 4 bytes).
+- The far end is deaf for about 2 ms after each frame (it reads the
+  packet and re-arms RX in loop context) and again for 1-2 ms right
+  after it transmits an ACK or NAK. Hence the 2 ms hold between two
+  fragments (`kFlrcTurnaroundMs`) and the ARQ pacing above.
+- The ping-pong (13-byte frames both ways) hides every length problem:
+  prove radio behaviour with `t3s3_diag` and mixed frame lengths.
+
 ## Code conventions
 
 - C++17, PlatformIO. One .h/.cpp per module under src/core or src/transport.
@@ -109,8 +147,14 @@ encryption via esp_now_set_kok (PMK/LMK same as ESP32).
 - Every public function has a doc comment stating: thread/task context,
   max blocking time, failure mode.
 - Unit tests (native env) mandatory for: HDLC roundtrip, escaping edge
-  cases, fragmentation/reassembly, dedup window. Golden vectors live in
-  test/golden/. CI must run `pio test -e native` + flrn lint.
+  cases, fragmentation/reassembly, dedup window, and every fix. Golden
+  vectors live in test/test_hdlc_golden/golden/. Transport code that
+  talks to the radio is tested in `native_flrc` against the RadioLib
+  stub (test/support/RadioLib.h): model in the stub the chip behaviour a
+  test depends on, and watch each new test fail first.
+- CI (`.github/workflows/ci.yml`) runs `pio test -e native`, `pio test -e
+  native_flrc`, `pio run` (every env) and flrn's pytest, build and twine
+  check. There is no lint step.
 - Commits: conventional (feat:/fix:/docs:/test:), present tense, one
   logical change. No secrets, no personal data, no .env files.
 
@@ -120,6 +164,13 @@ encryption via esp_now_set_kok (PMK/LMK same as ESP32).
   installable with `pipx install flrn`). Commands: `flrn scan`,
   `flrn config`, `flrn stats`, `flrn test`, `flrn doctor`,
   `flrn setup`.
+- `flrn scan` lists CH340 ports only; the T3S3 is native USB CDC, so pass
+  explicit ports there.
+- `flrn test` is a strict delivery test: every frame back, in order and
+  unchanged, otherwise FAIL with exit 1. It paces itself: the bridge's
+  ARQ window is 8 frames and the serial link has no flow control, so a
+  burst beyond the window is refused (`tx_window_overflow`), never
+  queued.
 - Host installer (`curl -sSL flrnode.sh | sh`): installs rns (`pip install
   rns`), writes a reticulum.conf with the SerialInterface block for the
   detected port, starts rnsd, prints the Sideband next step.
@@ -138,17 +189,56 @@ static files). Add boards to the manifest, not to the code.
       amended acceptance (0 send failures, 100% forward delivery, >= 99%
       round-trip; measured runs in STATUS.md). RSSI printing and the
       esp32 env hardware run move to M2 entry.
-- [ ] M2 HDLC bridge: rnsd on two hosts exchanges announces; `rnstatus`
-      shows interface; `rnspong`/Sideband chat works.
-- [ ] M3 flrn CLI complete + host installer + doctor.
+- [x] M2 HDLC bridge — closed 2026-09-28 with amended acceptance (gate 3
+      ran on one bench PC with two isolated RNS instances; results in
+      STATUS.md).
+- [ ] M3 flrn CLI complete + host installer + doctor (code complete,
+      gates pending: TEST-CHECKLIST.md).
 - [ ] M4 FLRC transport (needs SX1280 hardware): fragmentation/ARQ,
-      benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m.
+      benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m. Bring-up on
+      the bench is done (2026-12-04: bridge pair gate PASS at 260, 520
+      and 1040 kbps, about 2 m indoors; STATUS.md). The walk test and
+      the benchmark matrix remain.
 - [ ] M5 Web flasher + launch assets (README ES/EN, GIF, benchmark table).
 
 When a milestone needs physical hardware, write the exact steps in
 TEST-CHECKLIST.md (flash commands, what to observe, what numbers to
 write down and where) and stop. The human runs it and pastes results
 into STATUS.md.
+
+## Bench rules (real hardware)
+
+- By default the human runs the bench. Only when the owner asks, you
+  drive it yourself with the owner present; record such runs in
+  STATUS.md as agent-run, with the same numbers and the same honesty.
+- Antennas on every board before any transmit. Never raise TX power or
+  disable LBT to make a measurement pass.
+- Two identical USB boards: flash by the `/dev/serial/by-id/...` path
+  (the `ttyACM*` number swaps between re-plugs) and tell them apart by
+  the boot-line `sid`.
+- Upload with `PLATFORMIO_UPLOAD_FLAGS="--no-stub"`: the esptool stub
+  handshake fails intermittently on one board. A board that stays silent
+  after a re-flash needs manual download mode (hold BOOT while plugging
+  in, flash, then press RST).
+- The t3s3 envs build 4 MB images (a bench unit carries a 4 MB chip and
+  an 8 MB image boot-loops). An env inherits only the `${t3s3.*}` keys
+  it names.
+- To isolate a radio defect: `pio run -e t3s3_diag` (interactive bench
+  tool, commands at the top of firmware/src/diag_app.cpp; no transport,
+  no HDLC) and the `FLR_M1_VERBOSE` build flag (JSON traces, off by
+  default). Diag toggles persist across runs: hard-reset both boards
+  before each measurement. Measure latency with the normal build: trace
+  lines share the serial port with the HDLC output.
+- Measure with mixed frame lengths, one frame at a time, before blaming
+  the protocol: equal-length frames hide the length bugs above, and a
+  burst hides them behind ARQ retries. Then repeat with several frames
+  in flight: single frames hide queueing bugs (bench 2026-11-25: 360 of
+  360 one at a time, 47 of 50 with eight in flight).
+- Every bench procedure resets both boards, which hides a known
+  limitation: a node that reboots alone on the sending side wedges that
+  direction until the receiver is reset and then the sender. Exercise
+  it on purpose before calling a flow robust (STATUS.md, protocol.md
+  section 5.4).
 
 ## Benchmarks format (docs/benchmarks.md)
 
@@ -169,5 +259,6 @@ neither.
 - Don't touch vendor/, flasher deps, or lockfiles unless the task demands it.
 - Don't increase TX power defaults or remove LBT to "make tests pass".
 - Don't fake benchmark rows or mark hardware milestones complete
-  without human-run checklist results.
+  without real checklist results recorded in STATUS.md (human-run, or
+  agent-run at the owner's request with the owner present).
 - Don't refactor across layers in the same commit as a feature.
