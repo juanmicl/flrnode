@@ -421,9 +421,21 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
 - Init order (first failure aborts with the stage on the boot error
   line; the bridge stays up for CTRL diagnostics): SPI custom pins
   8 MHz → Module → `beginFLRC` → high-sensitivity → validated sync
-  word → CRC-3 → variable length 127 → DIO1 ISR → continuous RX. The DIO1
+  word → CRC-3 → variable length 127 → DIO1 ISR → continuous RX →
+  one DIO1 mapping for both directions (RX_DONE and TX_DONE on DIO1;
+  the CRC and header error flags latched), written once. The DIO1
   ISR only latches a flag and `pump()` does the radio work: RadioLib's
   SPI busy-waits call `yield()`, which panics from an ISR on Arduino.
+- Radio flow after init: RadioLib's chip-level primitives only. Its
+  transmit and receive calls re-stage the chip for every frame (11 SPI
+  transactions to start a TX, 23 to read a frame; this flow uses 4 and
+  4). A TX is staged straight from RX (sent length, WriteBuffer, flags
+  down, SetTx); after TX_DONE the flags go down and SetRx re-arms
+  continuous RX, with no standby in between. A received frame is read
+  in place (buffer status, ReadBuffer at the offset the chip reports,
+  packet status, flags down) while the chip keeps listening. Costs on
+  the T3S3 (bench 2026-12-04): 391-678 us to stage a TX, listening
+  again 365 us after TX_DONE is serviced, 240-543 us to read a frame.
 - TX: static 8-frame FIFO (RadioLib has no internal send queue; ARQ
   bursts up to 5 fragments). `send()` refuses len > 127 (RadioLib only
   checks 255 — the 7-bit FLRC length header would wrap silently) and a
@@ -439,10 +451,10 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   fragmentation (§6). ESP-NOW reports no minimum and its on-air bytes
   are unchanged.
 - RX length restore: every RX re-arm sets variable length 127 first.
-  RadioLib's TX staging writes the sent length into the chip's
-  packet-length field and `startReceive()` leaves it there, so after a
-  TX of L bytes no frame longer than L was stored (RX_DONE with the
-  right length, data buffer unchanged; bench 2026-11-24).
+  TX staging writes the sent length into the chip's packet-length
+  field and nothing restores it by itself, so after a TX of L bytes no
+  frame longer than L was stored (RX_DONE with the right length, data
+  buffer unchanged; bench 2026-11-24).
 - Half-duplex turnaround, in two parts.
   - Fragment to fragment: after a TX completes, the transport holds the
     next TX for 1 ms (`kFlrcTurnaroundMs`). The far end reads the packet

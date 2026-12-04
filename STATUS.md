@@ -564,3 +564,11 @@ hardware):
   254 bytes of the 256-byte buffer. A first attempt at this
   measurement was void: a separate upload step rebuilt without the
   build flag.
+- 2026-12-04 (review of the fast path, no bench time): the
+  corrupt-frame path is unchanged by the fast path and has never run
+  on the bench. At 2 m no frame has arrived with the CRC or header
+  error flag, so the drop path is untested on real hardware. Only
+  RX_DONE and TX_DONE raise DIO1 (the same as RadioLib's high-level
+  calls did); whether the chip raises RX_DONE together with the CRC
+  error is not known. If it does not, the error flag stays latched
+  until the next flags clear and that clear costs one good frame.

@@ -151,7 +151,11 @@ protocol.md section 7.2 has the details):
   offset 0 or 127 (the fragment after a 127-byte one). Always read at
   the offset `GetRxBufferStatus` reports.
 - Measure before optimising: a `-DFLR_M1_PROFILE` build and
-  `profile.py` give the microseconds of every RadioLib call.
+  `profile.py` give the microseconds of every RadioLib call. The bench
+  scripts (`m4_bench.py`, `gate.py`, `rates.py`, `repeat.py`,
+  `profile.py`, `offsets.py`, `pairs.py`) live in
+  `docs/internal/bench/`, which is git-ignored: they exist on the bench
+  machine only.
 
 ## Code conventions
 
@@ -251,7 +255,8 @@ into STATUS.md.
   measurements).
 - One pass misleads: the room has loss bursts (ten passes of the same
   255 frames took 2.75 s to 6.71 s at 1040 kbps, all delivered).
-  Repeat ten times (`repeat.py`) and quote best, median and worst.
+  Repeat ten times (`repeat.py` in `docs/internal/bench/`) and quote
+  best, median and worst.
 - To isolate a radio defect: `pio run -e t3s3_diag` (interactive bench
   tool, commands at the top of firmware/src/diag_app.cpp; no transport,
   no HDLC) and the `FLR_M1_VERBOSE` build flag (JSON traces, off by
