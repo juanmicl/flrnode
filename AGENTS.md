@@ -78,7 +78,7 @@ flrnode/
   never the transport (protocol.md sections 4-6). A slow half-duplex
   transport also declares how many frames may be in transit and how
   long the peer is deaf after transmitting (`maxInFlight()`,
-  `peerTurnaroundMs()`; FLRC: 1 frame, 3 ms). The ARQ honours both:
+  `peerTurnaroundMs()`; FLRC: 1 frame, 1 ms). The ARQ honours both:
   its retry timer counts from queueing, so a radio queue must never
   hold more than it can put on air within T_retry.
 - **Fragmentation & ARQ**: `docs/protocol.md` is the normative spec (PDU
@@ -132,9 +132,10 @@ protocol.md section 7.2 has the details):
   never stored.
 - Payloads shorter than 6 bytes are never stored (hence
   `kFlrcMinFrame`; the base ACK is 4 bytes).
-- The far end is deaf for about 2 ms after each frame (it reads the
-  packet and re-arms RX in loop context) and again for 1-2 ms right
-  after it transmits an ACK or NAK. Hence the 2 ms hold between two
+- The far end is deaf for 1.2-1.5 ms after each frame (it reads the
+  packet and re-arms RX in loop context) and for 0.65 ms right after it
+  transmits an ACK or NAK (profiler build, 2026-12-04; each RadioLib
+  SPI transaction costs 50-70 us). Hence the 1 ms hold between two
   fragments (`kFlrcTurnaroundMs`) and the ARQ pacing above.
 - The ping-pong (13-byte frames both ways) hides every length problem:
   prove radio behaviour with `t3s3_diag` and mixed frame lengths.

@@ -497,3 +497,33 @@ hardware):
   lost final ACK are pinned, the base stale and overflow rules carry
   the RETRY exception, and `tx_frags` is no longer counted twice on a
   re-key. Not on the bench: the wrap band needs a cum near 65535.
+- 2026-12-04 (bench, where the milliseconds go; profiler build
+  `FLR_M1_PROFILE` on ba6b9b4, one frame at a time, 20 reps per size,
+  at 260, 520 and 1040 kbps; the numbers are the same at every rate
+  because none of this is air time): each RadioLib SPI transaction
+  costs about 50-70 us fixed plus 2.5 us per byte. Staging a TX (LBT
+  probe, standby, startTransmit): 736 us for an 8-byte frame, 1021 us
+  for 123 bytes. After TX_DONE the radio listens again after 648 us.
+  After a good RX it listens again after 1213 us (8 bytes) to 1510 us
+  (123 bytes or more): readData 400-694 us because it goes through
+  standby, startReceive 338 us, finishTransmit 130 us,
+  variablePacketLengthMode 114 us. Interrupt to service 6-15 us; loop
+  tick 20 us. So the deaf windows are 0.65 ms after a TX and 1.2-1.5
+  ms after an RX, not the 2-2.5 ms the turnaround holds were sized
+  for, and the staging time already covers part of them. RadioLib
+  8.0.0 issues 11 SPI sessions to start a TX, 11 to re-arm after
+  TX_DONE and 23 to read a frame and re-arm: that is where the 4-5 ms
+  per fragment goes. The fast path (read and write the data buffer
+  without standby or re-staging) is designed against these numbers.
+- 2026-12-04 (bench, holds cut to what the measured deaf windows need:
+  `kFlrcTurnaroundMs` 2 -> 1 ms and `kFlrcPeerTurnaroundMs` 3 -> 1
+  ms, on ba6b9b4): the gate passes at 260, 520 and 1040 kbps (50/50
+  each way), soaks 255/255 each way. The 255-frame set, A -> B, 8 in
+  flight, with the ba6b9b4 reference in brackets: 4.70 s [7.87] =
+  86.4 [51.6] kb/s at 260 with 2 [103] tx retries; 4.16 s [4.28] =
+  97.6 [94.9] at 520 with 34 [20]; 3.00 s [3.39] = 135.5 [119.9] at
+  1040 with 17 [6]. Median latency of a 512-byte frame: 38.6 ms at
+  260 (was 49.4), 25.7 at 520 (29.5), 20.5 at 1040 (24.8). One pass
+  per rate, and the retransmission counts move a lot from pass to
+  pass: read the 260 kbps jump with care. Air time is now 52%, 31% and
+  22% of the capture.
