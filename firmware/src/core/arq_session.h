@@ -46,11 +46,14 @@ class ArqSession {
   // Context: loop. Blocking: one fragmentation burst + sends.
   bool tx(const uint8_t* frame, size_t len, uint32_t nowMs);
   // One raw PDU from the transport pump: DATA -> reassembler (+ ACK/NAK
-  // emission per section 5.2 triggers), ACK -> retire window frames,
-  // NAK -> retransmit of listed fragments: at once, or once the peer's
-  // turnaround has elapsed when it has not (tick sends it, counted as
-  // the same retry). After an ACK or NAK new frames wait out that
-  // turnaround. L2_CTRL drops.
+  // emission per section 5.2 triggers; a RETRY-marked stale or overflow
+  // fragment is re-ACKed and, from W behind the cum on, wipes the
+  // receive slots — section 5.4 resync), ACK -> retire window frames,
+  // or — before the first accepted ACK — resync a rebooted sender
+  // (foreign-ACK test, re-key in place), NAK -> retransmit of listed
+  // fragments: at once, or once the peer's turnaround has elapsed when
+  // it has not (tick sends it, counted as the same retry). After an
+  // ACK or NAK new frames wait out that turnaround. L2_CTRL drops.
   // Context: pump. Blocking: bounded by one frame.
   void onPdu(const uint8_t* raw, size_t len, uint32_t nowMs);
   // Starts pending frames (pacing, oldest first), then the timer ladder
@@ -93,7 +96,9 @@ class ArqSession {
 
   TxFrame* freeFrame_();
   TxFrame* findBySeq_(uint16_t seq);
-  uint16_t allocSeq_();
+  uint16_t allocSeq_();  // pre-increments past the 0 sentinel; the first
+                         // SEQ it returns after begin() latches firstSeq_
+                         // (the 5.4 foreign-ACK anchor)
   // True when the NEXT seq to allocate would land beyond the receiver's
   // window top (lastCum_ + W, section 5.1). Modular: handles SEQ wrap.
   // Context: loop/pump. Blocking: never. Failure: none.
@@ -130,6 +135,14 @@ class ArqSession {
   bool nakRetransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs);
   void dropFrame_(TxFrame& f);
   void retireAcked_(uint16_t cumSeq, uint8_t bitmap);
+  // Section 5.4 resync: re-key every window frame in place, oldest
+  // allocation first — a fresh SEQ each (allocation resumes from the
+  // foreign ACK's cum), retries, covered bits, last-send times, started
+  // flag and pending NAKs reset; allocOrder, payload and fragmentation
+  // kept. Counters untouched (nothing dropped, tx_frags not
+  // re-counted). Context: pump (from onPdu). Blocking: bounded by the
+  // window. Failure: none (SEQs stay inside the ACKed window).
+  void rekeyWindow_();
   void promoteBacklog_(uint32_t nowMs);
   void emitAck_();
   void emitNak_(const RxReport& rep);
@@ -147,6 +160,8 @@ class ArqSession {
   uint16_t backlogLen_[kBacklog] = {0};
   size_t backlogHead_ = 0, backlogCount_ = 0;
   uint16_t nextSeq_ = 0;
+  uint16_t firstSeq_ = 0;  // first SEQ allocSeq_() returned since begin()
+                           // (5.4 foreign-ACK anchor); 0 = none allocated
   uint16_t lastCum_ = 0;  // cumulative ACK of the most recent ACK (5.1
                           // window bound for new SEQ allocation)
   uint32_t allocCounter_ = 0;

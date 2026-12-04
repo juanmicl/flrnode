@@ -83,9 +83,10 @@ flrnode/
   hold more than it can put on air within T_retry.
 - **Fragmentation & ARQ**: `docs/protocol.md` is the normative spec (PDU
   format, window/ACK/NAK state machine, constants, conformance matrix
-  P-01..P-31). Implement from that spec only; do not re-derive formats
-  here. The native suites reference the matrix IDs; HDLC golden vectors
-  live in firmware/test/test_hdlc_golden/golden/.
+  P-01..P-32, with P-19 split into a and b). Implement from that spec
+  only; do not re-derive formats here. The native suites reference the
+  matrix IDs; HDLC golden vectors live in
+  firmware/test/test_hdlc_golden/golden/.
 - **LBT before every TX** (RSSI threshold + random backoff 1-15 slots).
   This is a regulatory requirement (see compliance).
 - **Stats counters** on every layer (tx/rx frames/bytes, airtime ms, RSSI,

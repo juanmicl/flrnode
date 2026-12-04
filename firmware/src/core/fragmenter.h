@@ -75,6 +75,12 @@ class Reassembler {
   // pump/loop. Blocking: never. Failure: none.
   bool takeCompleted();
   uint16_t rcvCum() const { return rcvCum_; }
+  // Frees every receive slot; rcvCum and the baseline stay. Resync
+  // helper (section 5.4): the owner calls it when a RETRY-marked
+  // fragment proves the peer rebooted alone, so its re-keyed frames
+  // cannot merge with slots left behind by the pre-reset sender.
+  // Context: pump. Blocking: O(slots). Failure: none.
+  void clearSlots();
 
  private:
   struct Slot {

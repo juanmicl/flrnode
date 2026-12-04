@@ -207,8 +207,10 @@ reassembled** at receiver. 0 = not yet / unknown. Cumulative ACK N advances
 the sender window. Sender advances its `cumulative_ack` to the highest
 contiguous 1-bit.
 
-Receiver sends ACK when: a frame completes reassembly, or upon receiving a
-duplicate fragment (idempotent re-ACK). No delayed-ACK, no piggybacking in v1.
+Receiver sends ACK when: a frame completes reassembly, upon receiving a
+duplicate fragment (idempotent re-ACK), or upon a RETRY-marked stale or
+overflow fragment (resync re-ACK, §5.4). No delayed-ACK, no piggybacking
+in v1.
 
 Padded form (transports with a minimum frame length, §7.2): where L1
 cannot deliver a 4-byte frame the ACK is sent as `B0 SEQ B3 00 00` (6 B,
@@ -264,14 +266,51 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
   fragment that arrives before any full one has no size to sit behind:
   it is not stored and its bit stays clear, so the NAK keeps asking for
   it until it arrives again behind a full fragment (P-30).
-- Known limitation, pending a resync amendment: frames are identified
-  by position only, so a sender that restarts mid-stream (SEQ restarts
-  at 1) has every new frame read as stale, and stale is silent: that
-  direction delivers nothing, and the sender spends MAX_RETRIES on each
-  frame, until the receiver is reset as well. The receiver then
-  baselines on the first frame it completes, as it does when it
-  restarts alone; restarting the sender once more afterwards is
-  harmless (P-31).
+- Resync after a lone reboot (amendment 2026-12-04; P-19b, P-31,
+  P-32). SEQ carries no sender identity, so a peer that rebooted alone
+  is detected only through its RETRY marks and its ACKs. Both sides
+  resync without a manual reset:
+  - Receiver: a RETRY-marked DATA-FRAG is a fragment the sender still
+    holds, so it is answered even when it is stale or outside the
+    window — the receiver emits its normal ACK (`rx_stale` /
+    `rx_window_overflow` still count the fragment). Fragments WITHOUT
+    RETRY keep the old behaviour: stale stays silent (P-07), overflow
+    gets the empty NAK (P-10). When the RETRY-marked fragment lies at
+    least W behind `rcv_cum` (modular `(rcv_cum - SEQ) ≥ W` — no live
+    sender holds a frame that far back: it never allocates below its
+    last accepted cum), the sender has rebooted alone. The receiver
+    then FIRST frees every slot above `rcv_cum` — leftovers of the
+    pre-reset sender at `rcv_cum+1…` would otherwise merge with the
+    sender's re-keyed frames — so its ACK bitmap comes back empty.
+  - Sender: before its first allocation it ignores ACKs (nothing to
+    retire, and the test below has no anchor). After it, and until it
+    has ACCEPTED an ACK since boot, an ACK whose cumulative N is
+    linearly farther from its first allocated SEQ F than its whole
+    allocation — `(N - F) mod 65536 > (A - F) mod 65536`, with A the
+    allocation frontier — is FOREIGN: the peer kept counting through
+    the reboot. A half-range comparison cannot substitute: the
+    distance between the boot numbering and the peer's cum is
+    unbounded. On a foreign ACK the sender accepts the cum (this also
+    unblocks the backlog) and then:
+    - if the cum lies within W of F (`1 ≤ (F - N) mod 65536 ≤ W`, the
+      wrap band), it KEEPS its SEQs and retires by the ACK as usual;
+    - otherwise it re-keys every window frame in place, oldest
+      allocation first: a fresh SEQ each (allocation resumes from N);
+      per frame the retry counts, covered bits, last-send times,
+      started flag and pending NAKs are reset; allocation order (FIFO)
+      and payload/fragmentation are kept. Nothing counts as dropped
+      and `tx_frags` is not re-counted by the re-key. The frames are
+      pending again, so pacing hands them out under `maxInFlight`
+      after the peer's turnaround — the resync ACK is a peer
+      transmission.
+    Backlog frames need nothing: they promote with the next fresh SEQs
+    once the accepted cum unblocks allocation.
+  - Residuals (documented, not fixed; the complete cure is a reserved
+    "fresh sender" flag bit in B0): with cum ≤ W, frames the fresh
+    numbering places at or below the peer's cum are retired as
+    delivered without being delivered (their content is lost); at
+    cum = 65529 the wrap band keeps SEQs whose frames overflow the
+    receiver's window edge, and those frames are lost.
 
 ### 5.5 Flow & error accounting (mandatory counters)
 
@@ -521,7 +560,8 @@ test/test_hdlc_golden/golden/)
 | P-16| LBT busy 8× / TX-FIFO full                            | LBT: head stays queued, no retry consumed; refused send (FIFO full) → ARQ ladder recovers |
 | P-17| 1000 frames @10 fps soak                              | 0 loss (cabled), mem stable |
 | P-18| CTRL roundtrip all cmds                                | schema-conformant replies |
-| P-19| Reset mid-burst                                        | resync ≤ 1 frame loss |
+| P-19a| Receiver reset mid-burst | resync ≤ 1 frame loss (baselines on the first completion, §5.4) |
+| P-19b| Sender reset mid-burst (alone) | foreign-ACK resync: re-ACK on RETRY, sender re-keys, delivered without resetting the receiver (§5.4 residuals) |
 | P-20| 2 h soak with stats_period 5 s                        | no drift/leak (heap delta < 512 B) |
 | P-21| ACK / empty NAK on a transport with MIN_FRAME 6 B       | sent as the 6-byte padded form (zero tail); both forms accepted; non-zero trailing bytes dropped |
 | P-22| L3 lengths 124/247/370/493 B on FLRC (MTU 127)          | budget 122 B for that frame, every PDU ≥ 6 B, delivered byte-exact (also after a lost tail) |
@@ -533,7 +573,8 @@ test/test_hdlc_golden/golden/)
 | P-28| Send-failure flag with no STARTED frame; NAK for a pending frame | no retry charged, nothing sent |
 | P-29| L3 lengths 2..512 B on FLRC under air loss both ways   | delivered once, byte-exact, every PDU 6..127 B, `meta_conflict` 0 |
 | P-30| 122-byte and 123-byte fragments interleaved, last fragment first | delivered byte-exact; a last fragment before any full one is not stored; `meta_conflict` 0 |
-| P-31| Sender restarts mid-stream (known limitation, §5.4)     | new frames are stale (`rx_stale++`), nothing delivered until the receiver is reset |
+| P-31| Sender restarts mid-stream (resync, §5.4) | stale/overflow RETRY fragments are re-ACKed, sender re-keys; delivered without resetting the receiver (residuals: cum ≤ W frames retired as delivered; cum = 65529 window-edge loss) |
+| P-32| Resync ACK: stale or overflow fragment with RETRY set | ACK, never the empty NAK; when the fragment is ≥ W behind `rcv_cum`, slots are freed and the bitmap is empty; `rx_stale`/`rx_window_overflow` still count |
 
 ---
 

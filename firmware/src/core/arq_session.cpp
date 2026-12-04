@@ -17,6 +17,7 @@ void ArqSession::begin(Transport* t, uint32_t nowMs, uint16_t seedSeq) {
   peerTurnaroundMs_ = t->peerTurnaroundMs();
   notBeforeMs_ = nowMs;  // nobody has held the turn so far
   nextSeq_ = seedSeq;
+  firstSeq_ = 0;
   lastCum_ = 0;
   allocCounter_ = 0;
   backlogHead_ = 0;
@@ -41,6 +42,7 @@ ArqSession::TxFrame* ArqSession::findBySeq_(uint16_t seq) {
 
 uint16_t ArqSession::allocSeq_() {
   do { ++nextSeq_; } while (nextSeq_ == L2_SEQ_SENTINEL);  // skip 0, wrap
+  if (firstSeq_ == 0) firstSeq_ = nextSeq_;  // 5.4: foreign-ACK anchor
   return nextSeq_;
 }
 
@@ -167,6 +169,27 @@ void ArqSession::retireAcked_(uint16_t cumSeq, uint8_t bitmap) {
   }
 }
 
+void ArqSession::rekeyWindow_() {
+  // Oldest allocation first: allocOrder is strictly increasing, so each
+  // pass picks the smallest order above the one re-keyed before it.
+  uint32_t prev = 0;
+  for (uint8_t r = 0; r < kWindow; ++r) {
+    TxFrame* next = nullptr;
+    for (auto& f : win_)
+      if (f.seq != 0 && f.allocOrder > prev &&
+          (next == nullptr || f.allocOrder < next->allocOrder))
+        next = &f;
+    if (next == nullptr) break;
+    prev = next->allocOrder;
+    next->seq = allocSeq_();            // fresh SEQ; allocOrder kept
+    next->covered = 0;
+    next->nakPending = 0;
+    next->started = false;              // pacing hands it over again
+    memset(next->retries, 0, sizeof(next->retries));
+    memset(next->lastSendMs, 0, sizeof(next->lastSendMs));
+  }
+}
+
 bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
                                 uint32_t nowMs, TxFrame* f) {
   memcpy(f->frame, frame, len);
@@ -245,7 +268,38 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
   size_t pn;
   if (!l2Decode(raw, len, &h, &pl, &pn)) return;
   if (h.ftype == L2_ACK) {
-    retireAcked_(h.seq, (uint8_t)((h.fragIdx << 4) | h.fragCnt));
+    const uint16_t cum = h.seq;
+    const uint8_t bitmap = (uint8_t)((h.fragIdx << 4) | h.fragCnt);
+    // Before this session's first allocation there is nothing to retire
+    // and the foreign-ACK test has no anchor: an ACK that arrives then
+    // (a peer's leftover from before a reboot) only counts for the
+    // half-duplex turnaround. lastCum_ stays 0, so the resync below
+    // stays armed for the first ACK that follows an allocation.
+    if (firstSeq_ == 0) {
+      notBeforeMs_ = nowMs + peerTurnaroundMs_;
+      return;
+    }
+    // Section 5.4 resync: until the first accepted ACK, a cum that is
+    // LINEARLY farther from our first allocated SEQ than the whole
+    // allocation belongs to a peer that kept counting through our
+    // reboot. A half-range comparison cannot work here — the distance
+    // between the boot numbering and the peer's cum is unbounded.
+    if (lastCum_ == 0 &&
+        (uint16_t)(cum - firstSeq_) > (uint16_t)(nextSeq_ - firstSeq_)) {
+      lastCum_ = cum;  // accepted either way; this also unblocks backlog
+      // Wrap band: our SEQs sit within W of the peer's cum, inside its
+      // retirement reach — keep them and retire by the ACK as usual.
+      const int16_t behind = (int16_t)(uint16_t)(firstSeq_ - cum);
+      if (behind >= 1 && behind <= (int16_t)kWindow) {
+        retireAcked_(cum, bitmap);
+      } else {
+        nextSeq_ = cum;
+        rekeyWindow_();
+      }
+      notBeforeMs_ = nowMs + peerTurnaroundMs_;  // the resync ACK is a
+      return;                                    // peer transmission
+    }
+    retireAcked_(cum, bitmap);
     // The peer just transmitted and is deaf for its turnaround: the
     // frame this ACK frees a place for starts in tick(), not before.
     notBeforeMs_ = nowMs + peerTurnaroundMs_;
@@ -275,14 +329,34 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
                                        pn, nowMs);
     switch (r) {
       case FragRx::STALE:
-        ++stats_.rxStale;                // silent drop (P-07): no re-ACK
+        ++stats_.rxStale;                 // still counted (5.5)
+        if (h.flags & L2_FLAG_RETRY) {
+          // 5.4 resync: a RETRY-marked stale fragment is one the sender
+          // still holds — re-ACK it so its ladder stops (a lost final
+          // ACK must not cost the frame). From W behind the cum on, no
+          // live sender can hold the frame: it rebooted alone, and its
+          // re-keyed frames must not merge with our leftovers — wipe.
+          if ((uint16_t)(reasm_.rcvCum() - h.seq) >= kWindow)
+            reasm_.clearSlots();
+          emitAck_();
+        }                                 // else silent (P-07)
         return;
       case FragRx::ACCEPTED_DUP:
         ++stats_.rxDups;                 // idempotent re-ACK trigger (5.2)
         emitAck_();
         return;
       case FragRx::OVERFLOW:
-        ++stats_.rxWindowOverflow;
+        ++stats_.rxWindowOverflow;       // still counted (5.5)
+        if (h.flags & L2_FLAG_RETRY) {
+          // 5.4 resync: a live sender is never ahead of the window — a
+          // RETRY-marked overflow fragment is a rebooted sender. Same
+          // answer as the stale case (the wipe always fires here), in
+          // place of the empty NAK.
+          if ((uint16_t)(reasm_.rcvCum() - h.seq) >= kWindow)
+            reasm_.clearSlots();
+          emitAck_();
+          return;
+        }
         emitNak_(RxReport{});            // empty NAK: receiver is ahead
         return;
       case FragRx::META_CONFLICT:

@@ -4,8 +4,8 @@
 // observable is the wire: every send() a session hands to its transport
 // is logged with the time it happened, so "started" is read off the
 // transport calls, never off session state. Case 1 pins the default
-// limits and case 8 a known limitation; the others drive the paced
-// sender.
+// limits and case 8 the sender-reset resync under pacing; the others
+// drive the paced sender.
 #include <unity.h>
 #include <vector>
 #include "../mock_transport.h"
@@ -413,36 +413,52 @@ static void test_send_failure_touches_started_frame_only() {
   TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)dataSends(m.ta, 2).size());
 }
 
-// 8. P-31. KNOWN LIMITATION (characterisation, protocol.md section 5.4). A
-//    sender that restarts mid-stream begins again at SEQ 1, which its
-//    peer reads as stale (SEQ <= rcv_cum): that direction delivers
-//    nothing until the receiver is reset and then the sender. Pending a
-//    resync amendment; this documents the behaviour, it does not condone it.
-static void test_sender_reboot_wedges_until_peer_reset_known_limitation() {
+// 8. P-19b under pacing (replaces the old wedge characterisation: the
+//    resync of section 5.4 makes the receiver reset unnecessary). A
+//    sender that reboots alone with a FULL window plus a FULL backlog
+//    (12 frames queued at the reset) resyncs from the peer's ACK and
+//    delivers all 12 in order — with the default limits and with the
+//    FLRC pacing knobs (one frame in flight, 3 ms turnaround).
+static void test_sender_reset_full_window_and_backlog() {
+  static uint8_t f[20];
+  for (int i = 0; i < 20; ++i) f[i] = (uint8_t)(i * 3 + 1);
+
   PacingNode n; n.init();
-  static uint8_t f[20]; fillFrame(f, 20, 0);
-  for (int i = 0; i < 3; ++i) {      // a healthy link: seqs 1..3
+  for (int i = 0; i < 10; ++i) {              // healthy stream: cum 10
+    f[0] = (uint8_t)i;
     TEST_ASSERT_TRUE(n.txA(f, 20));
     n.run(n.curT + 20);
   }
-  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
-  n.sa.begin(&n.ta, n.curT);         // the sender restarts: SEQ restarts at 1
-  for (int i = 0; i < 3; ++i) {
+  TEST_ASSERT_EQUAL_UINT32(10, (uint32_t)n.delivered.size());
+  n.sa.begin(&n.ta, n.curT);                  // the sender reboots alone
+  for (int i = 0; i < 12; ++i) {              // 8 window + 4 backlog
+    f[0] = (uint8_t)(50 + i);
     TEST_ASSERT_TRUE(n.txA(f, 20));
-    n.run(n.curT + 20);
   }
-  // Nothing gets through.
-  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
-  // Every frame is read as stale; the first is also retransmitted by
-  // the ladder 60 ms on (no ACK ever comes) and read as stale again.
-  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(3, n.sb.stats().rxStale);
-  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.sa.stats().txRetries);
-  TEST_ASSERT_EQUAL_UINT32(3, n.sb.stats().ackSent);  // silent (P-07)
-  n.sb.begin(&n.tb, n.curT);         // the receiver is reset, then the sender
-  n.sa.begin(&n.ta, n.curT);
-  TEST_ASSERT_TRUE(n.txA(f, 20));
-  n.run(n.curT + 20);
-  TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());   // flowing again
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txWindowOverflow);
+  n.run(n.curT + 800);
+  TEST_ASSERT_EQUAL_UINT32(22, (uint32_t)n.delivered.size());
+  for (int i = 0; i < 12; ++i) {
+    f[0] = (uint8_t)(50 + i);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[10 + i].data(), 20);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+
+  PacingNode m; m.init(1, 3);                 // FLRC-style pacing knobs
+  for (int i = 0; i < 10; ++i) {
+    f[0] = (uint8_t)i;
+    TEST_ASSERT_TRUE(m.txA(f, 20));
+    m.run(m.curT + 20);
+  }
+  TEST_ASSERT_EQUAL_UINT32(10, (uint32_t)m.delivered.size());
+  m.sa.begin(&m.ta, m.curT);                  // reboot alone, 12 queued
+  for (int i = 0; i < 12; ++i) {
+    f[0] = (uint8_t)(50 + i);
+    TEST_ASSERT_TRUE(m.txA(f, 20));
+  }
+  m.run(m.curT + 3000);
+  TEST_ASSERT_EQUAL_UINT32(22, (uint32_t)m.delivered.size());
+  TEST_ASSERT_EQUAL_UINT32(0, m.sa.stats().txDropped);
 }
 
 // 9. P-25. Backlog promotion under pacing: the 9th frame parks in the backlog
@@ -507,7 +523,7 @@ int main() {
   RUN_TEST(test_nak_retransmit_waits_for_peer_turnaround);
   RUN_TEST(test_paced_pair_delivers_with_one_frame_in_flight);
   RUN_TEST(test_send_failure_touches_started_frame_only);
-  RUN_TEST(test_sender_reboot_wedges_until_peer_reset_known_limitation);
+  RUN_TEST(test_sender_reset_full_window_and_backlog);
   RUN_TEST(test_backlog_promotion_waits_under_pacing);
   RUN_TEST(test_new_frame_waits_behind_older_pending_frames);
   return UNITY_END();

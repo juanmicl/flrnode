@@ -273,4 +273,8 @@ bool Reassembler::takeCompleted() {
   return c;
 }
 
+void Reassembler::clearSlots() {
+  for (auto& s : slots_) s.cnt = 0;  // latch / baseline / rcvCum untouched
+}
+
 }  // namespace flr
