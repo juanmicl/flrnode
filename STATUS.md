@@ -590,3 +590,31 @@ hardware):
   against 256 in a clean pass). With the old radio path a clean pass
   had 1 to 9. Each one waits out the 60 ms retry timer: about 1.9 s of
   a 3.5 s pass. At 260 kbps 1 to 2, at 520 kbps 7 in one pass.
+- 2026-12-05 (investigation of the ACK loss at 1040 kbps with the fast
+  path; open). Bench, throwaway builds in a separate worktree:
+  - Not a collision with new data: the ARQ starts the next frame only
+    after the ACK. Not the TX start either: standby before every TX
+    left 33 and 21 stale and raised the NAKs to 33 and 16.
+  - Timing matters. A 2 ms wait after every reception gave 12 stale in
+    one pass (3.36 s, the best so far) and 8 frames dropped in the
+    next. A 500 us wait after every reception was worse (30-40 stale,
+    37-51 NAK): it delays the NAKs too, which then meet the sender's
+    next fragment.
+  - Re-arming through standby is worse (41-67 stale, 32-53 NAK), and
+    without a second flags clear the link stalled in two passes of two.
+  - A 64-bit preamble is not an option: RadioLib rejects it and the
+    radio does not start.
+  - The verbose build cannot count this (137 and 194 of 255 delivered).
+    Its trace still shows the shapes: corrupt frames arrive as RX_DONE
+    with CRC_ERROR (0x0042), 10 to 13 per pass at the receiver, and B
+    stages its ACK before A has serviced its own TX_DONE.
+  - Datasheet Rev 3.3: TX to RX in 60 us with no standby needed; FLRC
+    AGC preamble 32 bits at most; sensitivity -100, -104 and -105 dBm
+    at 1040, 520 and 260 kbps with CR 3/4; errata 16.1 (BUSY can hang
+    in continuous RX above about 220 packets/s) and 16.3.
+  Open: why one ACK in eight is lost at 1040 kbps (3% at 520, 1% at
+  260) when the sender has been back in RX for 0.25-0.55 ms; why the 8
+  frames in flight exhausted their retries in six experimental passes
+  (never with the normal build); and whether a frame can reach the
+  host altered (two passes with the 500 us wait delivered 254 and 253
+  of 255 with nothing dropped by the ARQ).

@@ -125,7 +125,11 @@ protocol.md section 7.2 has the details):
   which panics from an ISR, and each SPI transaction heap-allocates.
   The DIO1 ISR only latches a flag and `pump()` does the radio work.
 - A good FLRC packet raises RX_DONE alone (flags 0x0002); HEADER_VALID
-  never appears.
+  never appears. A corrupt one raises RX_DONE together with CRC_ERROR
+  (0x0042), seen on both boards (verbose trace, 2026-12-05); the
+  transport drops it by the flags. Datasheet erratum 16.3 asks for the
+  packet status to be checked as well; the transport does not do that
+  yet.
 - TX staging writes the sent length into the chip's packet-length field
   and `startReceive()` leaves it there: restore variable length before
   every RX re-arm, or frames longer than the last TX are announced but
@@ -146,10 +150,23 @@ protocol.md section 7.2 has the details):
   chip-level primitives after `begin()` (a subclass lifts the
   protected ones): 4 transactions per step, no standby.
 - A TX can start straight from RX, and `SetRx` straight after TX_DONE
-  (bench 2026-12-04, full pair gate).
+  (bench 2026-12-04, full pair gate; datasheet table 10-2 gives 60 us
+  for TX to RX, and RadioLib's `setRx` returns once BUSY falls). The
+  gate hides loss: with this flow about one ACK in eight is lost at
+  1040 kbps (STATUS.md, 2026-12-04/05; the cause is open).
 - In continuous RX the chip's data pointer moves: a frame lands at
   offset 0 or 127 (the fragment after a 127-byte one). Always read at
   the offset `GetRxBufferStatus` reports.
+- FLRC preamble: 32 bits is the chip's maximum AGC preamble (datasheet
+  table 14-34), on top of a fixed 21-bit one. RadioLib rejects more, so
+  a longer value stops the radio at init and the board prints no boot
+  line.
+- Datasheet erratum 16.1: in continuous RX (`SetRx` without a timeout)
+  the chip can hang BUSY above about 220 packets/s; the workaround is
+  single-packet RX with a re-arm after each packet. A five-fragment
+  frame at 1040 kbps puts 350-400 fragments/s through the receiver.
+- FLRC sensitivity, CR 3/4, PER 1% (datasheet table 6-5): -100 dBm at
+  1040 kbps, -104 at 520, -105 at 260.
 - Measure before optimising: a `-DFLR_M1_PROFILE` build and
   `profile.py` give the microseconds of every RadioLib call. The bench
   scripts (`m4_bench.py`, `gate.py`, `rates.py`, `repeat.py`,
@@ -253,6 +270,16 @@ into STATUS.md.
   -t upload --upload-port ...`): a separate `-t upload` rebuilds without
   it and flashes the normal firmware (bench 2026-12-04, two void
   measurements).
+- The verbose build prints inside the radio loop. At 1040 kbps that
+  delays the sender past the ACK and causes the loss it is meant to
+  show (137 and 194 of 255 frames delivered in two passes). Use it to
+  see a sequence, never to count loss at that rate.
+- `repeat.py` skips a pass when a board does not report the rate on its
+  boot line, and prints the boot line and flrn's reply when it does:
+  read them. A build that dies at radio init looks like a reset glitch.
+- In a verbose capture, trace text can sit between a frame's payload
+  and its closing flag. Match frames by content after cutting at
+  `{"t":"` (`lostframes.py`).
 - One pass misleads: the room has loss bursts (ten passes of the same
   255 frames took 2.75 s to 6.71 s at 1040 kbps, all delivered).
   Repeat ten times (`repeat.py` in `docs/internal/bench/`) and quote
