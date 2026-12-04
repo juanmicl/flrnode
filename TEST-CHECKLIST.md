@@ -158,6 +158,11 @@ Keep both connected; monitor the pinger's port. Defaults on air:
 `flrn stats`.) Paste the pinger's final stats line (tx, rx, loss,
 rtt p50/p95, send_fail, ring_overflow) into STATUS.md.
 
+Status 2026-12-04: FAIL on this run (98.8% round trip: 12 of 1000),
+after 1000/1000 and 993/1000 on 2026-11-24. The pongs lost are the
+reply that follows a reception within a few ms (STATUS.md); not
+root-caused.
+
 ## Step 3: bridge pair over FLRC
 
 Status 2026-12-04: PASS on the bench (agent-run, owner present, commit

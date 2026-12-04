@@ -10,8 +10,9 @@ Living state. Update after each session (AGENTS.md).
       hardware results below)
 - [ ] M3 flrn CLI + host installer — CODE COMPLETE; awaiting gates
       (TEST-CHECKLIST.md phases; owner twine upload)
-- [ ] M4 FLRC transport + benchmarks (bring-up on the bench done
-       2026-12-04; walk test and benchmark matrix pending)
+- [ ] M4 FLRC transport + benchmarks (bridge pair gate PASS
+       2026-12-04; ping-pong acceptance not met on the 2026-12-04 run;
+       walk test and benchmark matrix pending)
 - [ ] M5 Web flasher + launch
 
 ## M1 amendments
@@ -438,3 +439,18 @@ hardware):
   not docs/benchmarks.md rows (no distance, LOS or p95 yet).
   Boards left at 260 kbps, both reset. Still to run on the pair: the
   sender-alone reboot test.
+- 2026-12-04 (bench, ping-pong; firmware 3111dc9, pinger on A, ponger
+  on B, 1000 pings at 100 ms, 260 kbps, about 2 m): pinger
+  `{"t":"m1_result","tx":1000,"rx":988,"loss":12,"send_fail":0,
+  "ring_overflow":0,"rtt_p50_ms":4,"rtt_p95_ms":5,"rtt_max_ms":24,
+  "verdict":"FAIL"}`; ponger `{"t":"pong_final","rx":999,"tx":999,
+  "highest_seq":1000}`. Against the M1 amended criteria: send failures
+  0, forward delivery 1000/1000 (highest_seq), round trip 988/1000 =
+  98.8%, under the 99% line: TEST-CHECKLIST step 2 FAILS on this run.
+  On 2026-11-24 the same pair gave 1000/1000 and 993/1000 after the
+  preamble change. 11 of the 999 pongs were lost against 1 ping
+  forward: the loss sits on the reply that follows a reception within
+  a few ms, not on the air in general. Not root-caused. Candidates:
+  the original sender's receiver not being settled that soon after its
+  own transmission, or the quick RX-to-TX switch at the replier. The
+  bridge has the same signature (about 1 lost final ACK in 100 sends).

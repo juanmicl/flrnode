@@ -196,10 +196,12 @@ static files). Add boards to the manifest, not to the code.
 - [ ] M3 flrn CLI complete + host installer + doctor (code complete,
       gates pending: TEST-CHECKLIST.md).
 - [ ] M4 FLRC transport (needs SX1280 hardware): fragmentation/ARQ,
-      benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m. Bring-up on
-      the bench is done (2026-12-04: bridge pair gate PASS at 260, 520
-      and 1040 kbps, about 2 m indoors; STATUS.md). The walk test and
-      the benchmark matrix remain.
+      benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m. Bench
+      2026-12-04: the bridge pair gate PASSES at 260, 520 and 1040 kbps
+      (about 2 m indoors); the ping-pong acceptance (>= 99% round trip)
+      FAILED that day with 98.8%, after 1000/1000 and 993/1000 on
+      2026-11-24. Open: that loss on quick replies, the walk test and
+      the benchmark matrix (STATUS.md).
 - [ ] M5 Web flasher + launch assets (README ES/EN, GIF, benchmark table).
 
 When a milestone needs physical hardware, write the exact steps in
