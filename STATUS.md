@@ -527,3 +527,17 @@ hardware):
   per rate, and the retransmission counts move a lot from pass to
   pass: read the 260 kbps jump with care. Air time is now 52%, 31% and
   22% of the capture.
+- 2026-12-04 (bench, run-to-run spread; 1 ms holds on ba6b9b4; ten
+  passes of the 255-frame set per rate, A -> B, 8 in flight, both
+  boards reset before each pass): at 1040 kbps the capture took 2.75 s
+  at best, 2.89 s median and 6.71 s at worst (185, 140 and 61 kb/s);
+  at 260 kbps 4.69 s, 5.11 s and 6.47 s (86, 80 and 63 kb/s). Every
+  pass delivered 255/255 intact. The slow passes are loss bursts: the
+  worst 1040 pass had 32 NAKs, 101 retransmitted fragments and 27
+  duplicate frames, against 0 NAKs in the best; at 260 kbps half the
+  passes had 7 to 17 NAKs and 30 to 57 retries. Four passes in all
+  counted one frame `tx_dropped` although it had been delivered. The
+  clean pass is the protocol's own cost: about 4 ms per fragment, of
+  which 1.4 ms on air at 1040 kbps. The bursts are not explained: LBT
+  samples the channel once before a TX, so short WiFi bursts on
+  2440 MHz would not be avoided.
