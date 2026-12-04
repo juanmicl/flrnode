@@ -139,6 +139,19 @@ protocol.md section 7.2 has the details):
   fragments (`kFlrcTurnaroundMs`) and the ARQ pacing above.
 - The ping-pong (13-byte frames both ways) hides every length problem:
   prove radio behaviour with `t3s3_diag` and mixed frame lengths.
+- RadioLib's high-level calls cost about 50-70 us per SPI transaction
+  plus 2.5 us per byte (byte-at-a-time transfer): 11 transactions to
+  start a TX, 11 to listen again after TX_DONE and 23 to read a frame
+  and listen again. The transport therefore uses RadioLib's
+  chip-level primitives after `begin()` (a subclass lifts the
+  protected ones): 4 transactions per step, no standby.
+- A TX can start straight from RX, and `SetRx` straight after TX_DONE
+  (bench 2026-12-04, full pair gate).
+- In continuous RX the chip's data pointer moves: a frame lands at
+  offset 0 or 127 (the fragment after a 127-byte one). Always read at
+  the offset `GetRxBufferStatus` reports.
+- Measure before optimising: a `-DFLR_M1_PROFILE` build and
+  `profile.py` give the microseconds of every RadioLib call.
 
 ## Code conventions
 
@@ -231,6 +244,14 @@ into STATUS.md.
 - The t3s3 envs build 4 MB images (a bench unit carries a 4 MB chip and
   an 8 MB image boot-loops). An env inherits only the `${t3s3.*}` keys
   it names.
+- A build flag must be in the same command as the upload
+  (`PLATFORMIO_BUILD_FLAGS="-DFLR_M1_PROFILE" pio run -e t3s3_bridge
+  -t upload --upload-port ...`): a separate `-t upload` rebuilds without
+  it and flashes the normal firmware (bench 2026-12-04, two void
+  measurements).
+- One pass misleads: the room has loss bursts (ten passes of the same
+  255 frames took 2.75 s to 6.71 s at 1040 kbps, all delivered).
+  Repeat ten times (`repeat.py`) and quote best, median and worst.
 - To isolate a radio defect: `pio run -e t3s3_diag` (interactive bench
   tool, commands at the top of firmware/src/diag_app.cpp; no transport,
   no HDLC) and the `FLR_M1_VERBOSE` build flag (JSON traces, off by

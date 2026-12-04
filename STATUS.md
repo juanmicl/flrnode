@@ -541,3 +541,26 @@ hardware):
   which 1.4 ms on air at 1040 kbps. The bursts are not explained: LBT
   samples the channel once before a TX, so short WiFi bursts on
   2440 MHz would not be avoided.
+- 2026-12-04 (bench, the fast radio path cb4e925 with 1 ms holds;
+  profiler build, one frame at a time, 20 reps per size, the same at
+  every rate): staging a TX takes 391 us for an 8-byte frame and 678 us
+  for 123 bytes (was 736 and 1021); the radio listens again 365 us
+  after TX_DONE (was 648); reading a frame takes 240 us (8 bytes) to
+  543 us (123 bytes), was 1213 to 1510, and the chip keeps listening
+  meanwhile. Per call: writeBuffer 350 us for 127 bytes and readBuffer
+  354 us (RadioLib transfers byte by byte, 2.5 us per byte), setTx
+  84 us, setRx 138 us, variablePacketLengthMode 114 us, the status
+  reads 38-55 us. Gate with the normal build: PASS at 260, 520 and
+  1040 kbps, soaks 255/255 each way, sender-alone reboot 20/20 after
+  in both directions. The 255-frame set: 3.82 s at 260 (106 kb/s, one
+  retry), 2.90 s at 520 (140 kb/s), 3.89 s at 1040 in a pass hit by a
+  loss burst (37 retries, 30 stale).
+  RX buffer offset (verbose build; 8, 64, 123, 127 and 13-byte frames,
+  30 reps, 180 PDUs): the chip reports offset 0 for most frames and
+  127 for the fragment that follows a 127-byte one, so in continuous
+  RX its data pointer does not sit still. The fast path reads at the
+  offset the chip reports, which is why everything arrives. The rule
+  the chip follows is not determined; the worst case is 127 + 127 =
+  254 bytes of the 256-byte buffer. A first attempt at this
+  measurement was void: a separate upload step rebuilt without the
+  build flag.
