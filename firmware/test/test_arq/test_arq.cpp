@@ -1,4 +1,6 @@
 #include <unity.h>
+#include <stdio.h>
+#include <string>
 #include <vector>
 #include "../mock_transport.h"
 #include "core/arq_session.h"
@@ -713,6 +715,88 @@ static void tx_send_refused_ladder_recovers() {
   TEST_ASSERT_GREATER_OR_EQUAL_UINT32(6, a.refusals);  // 1 + 5 ladder sends
 }
 
+// ---- Sender pacing pin (protocol.md 5.1, P-24) ----
+// The pacing rules key off the transport's limits. With the defaults
+// (8 frames in flight, 0 ms peer turnaround) not one PDU may move:
+// every send() either side made in one lossy run, in call order, is the
+// string below, recorded before the pacing change existed.
+
+// MockTransport that notes each send() as one token: aD1.0 = A sent
+// fragment 0 of seq 1 (suffix r = RETRY), bK2/40 = B ACKed cum 2 with
+// bitmap 0x40, aN2.1; = A NAKed fragment 0 of seq 2.
+struct TapTransport : MockTransport {
+  char side = 'a';
+  std::string* log = nullptr;
+  bool send(const uint8_t* d, size_t n) override {
+    flr::L2Pdu h; const uint8_t* pl; size_t pn;
+    if (log == nullptr || !flr::l2Decode(d, n, &h, &pl, &pn))
+      return MockTransport::send(d, n);
+    char tok[40];
+    int k = 0;
+    if (h.ftype == flr::L2_DATA_FRAG) {
+      k = snprintf(tok, sizeof(tok), "%cD%u.%u%s", side, (unsigned)h.seq,
+                   (unsigned)h.fragIdx,
+                   (h.flags & flr::L2_FLAG_RETRY) ? "r" : "");
+    } else if (h.ftype == flr::L2_ACK) {
+      k = snprintf(tok, sizeof(tok), "%cK%u/%X", side, (unsigned)h.seq,
+                   (unsigned)((h.fragIdx << 4) | h.fragCnt));
+    } else {
+      k = snprintf(tok, sizeof(tok), "%cN", side);
+      for (size_t e = 0; e + 3 <= pn; ++e)
+        k += snprintf(tok + k, sizeof(tok) - (size_t)k, "%u.%X;",
+                      (unsigned)((pl[e] << 8) | pl[e + 1]),
+                      (unsigned)pl[e + 2]);
+    }
+    *log += std::string(tok, (size_t)k);
+    *log += ' ';
+    return MockTransport::send(d, n);
+  }
+};
+
+static const char kDefaultSendSequence[] =
+    "aD1.0 aD2.0 aD2.1 aD3.0 aD3.1 aD3.2 aD4.0 aD4.1 aD5.0 aD6.0 "
+    "aD6.1 aD6.2 aD7.0 aD8.0 bK1/0 bK2/0 bN3.2; bK2/40 bK2/60 aD3.1r "
+    "aD9.0 aD9.1 aD10.0 bK2/62 bK2/63 bN3.2; aD3.1r bK5/18 aD6.0r "
+    "aD6.1r aD6.2r aD7.0r aD8.0r bN6.1; bN6.1; bK5/58 bK5/78 aD6.0r "
+    "bN6.1; aD6.0r bK10/0 ";
+
+static void test_default_limits_send_sequence_unchanged() {
+  std::string log;
+  TapTransport a, b;
+  a.log = &log; b.side = 'b'; b.log = &log;
+  flr::ArqSession sa, sb;
+  struct Link { flr::ArqSession* sa; flr::ArqSession* sb; uint32_t t; }
+      link{&sa, &sb, 0};
+  std::vector<std::vector<uint8_t>> delivered;
+  a.wire(&b); b.wire(&a);
+  sa.begin(&a, 0); sb.begin(&b, 0);
+  sb.onDelivered([](void* c, const uint8_t* d, size_t n) {
+    static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d, d + n);
+  }, &delivered);
+  a.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
+    auto* L = static_cast<Link*>(c); L->sa->onPdu(d, n, L->t);
+  }, &link);
+  b.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
+    auto* L = static_cast<Link*>(c); L->sb->onPdu(d, n, L->t);
+  }, &link);
+  a.setDropEvery(5);   // loss both ways: retries, NAKs, lost ACKs. The
+  b.setDropEvery(11);  // 13-fragment burst also overflows the mock's 8-frame
+                       // RX ring.
+  // Ten frames back-to-back: 8 in the window, 2 parked in the backlog.
+  static uint8_t f[flr::L3_MAX];
+  static const size_t lens[10] = {10, 300, 500, 247, 20, 512, 100, 5, 250, 123};
+  for (size_t k = 0; k < 10; ++k) {
+    f[0] = (uint8_t)k;
+    TEST_ASSERT_TRUE(sa.tx(f, lens[k], 0));
+  }
+  for (uint32_t t = 0; t < 3000; t += 5) {
+    link.t = t; sa.tick(t); sb.tick(t); a.pump(); b.pump();
+  }
+  TEST_ASSERT_EQUAL_UINT32(10, (uint32_t)delivered.size());
+  TEST_ASSERT_EQUAL_UINT32(0, sa.stats().txDropped);
+  TEST_ASSERT_EQUAL_STRING(kDefaultSendSequence, log.c_str());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_tx_single_frame_on_air);
@@ -741,5 +825,6 @@ int main() {
   RUN_TEST(mtu_123_five_frags);
   RUN_TEST(mtu_default_unchanged);
   RUN_TEST(tx_send_refused_ladder_recovers);
+  RUN_TEST(test_default_limits_send_sequence_unchanged);
   return UNITY_END();
 }

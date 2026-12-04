@@ -1,7 +1,9 @@
 // Transports with a minimum frame length (FLRC: the SX1280 loses every
 // PDU shorter than 6 B). The L2 session pads its control PDUs and
-// reshapes fragmentation around it: protocol.md 5.2, 5.3, 6 (P-21..23).
+// reshapes fragmentation around it: protocol.md 5.2, 5.3, 6 (P-21..P-23,
+// P-29, P-30).
 #include <unity.h>
+#include <stdio.h>
 #include <string.h>
 #include <vector>
 #include "../mock_transport.h"
@@ -10,11 +12,24 @@
 
 using Pdu = std::vector<uint8_t>;
 
+// MockTransport that also counts what the air then swallows: a PDU
+// below the minimum never reaches the far capture, so the captures
+// alone cannot show it.
+struct CountingTransport : MockTransport {
+  size_t shortSends = 0;  // below the 6-byte minimum (lost on air)
+  size_t longSends = 0;   // above the 127-byte FLRC frame
+  bool send(const uint8_t* d, size_t n) override {
+    if (n < 6) ++shortSends;
+    if (n > 127) ++longSends;
+    return MockTransport::send(d, n);
+  }
+};
+
 // Two sessions back-to-back over a wired mock pair. Every PDU a
 // transport received is captured before its session consumes it, so the
 // tests read the bytes on air, never session internals.
 struct MinFrameNode {
-  MockTransport ta, tb;
+  CountingTransport ta, tb;
   flr::ArqSession sa, sb;
   std::vector<Pdu> delivered;  // L3 frames sb delivered
   std::vector<Pdu> sbRx;       // DATA PDUs tb received from A
@@ -306,6 +321,134 @@ static void test_decode_padded_empty_nak_strict() {
   TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)pn);
 }
 
+// 512 B of pseudo-random bytes. Every frame is a prefix of it, so a
+// frame reassembled from misplaced bytes never matches by accident.
+static const uint8_t* noise() {
+  static uint8_t buf[flr::L3_MAX];
+  static bool once = false;
+  if (!once) {
+    uint32_t x = 0x25A9F1C3;
+    for (size_t i = 0; i < flr::L3_MAX; ++i) {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+      buf[i] = (uint8_t)x;
+    }
+    once = true;
+  }
+  return buf;
+}
+
+// 8. P-29 (P-22 for the four reshaped lengths). Every L3 length from 2
+//    to 512 B at the FLRC budget with the 6-byte minimum, under air
+//    loss both ways: each length is delivered once, byte-exact, with no
+//    PDU outside 6..127 B and no meta conflict.
+static void test_min6_every_length_under_loss() {
+  MinFrameNode n;
+  n.init(6, 123);
+  n.ta.setDropEvery(3);  // every 3rd of A's sends (fragments and retries)
+  n.tb.setDropEvery(5);  // every 5th of B's sends (ACKs and NAKs)
+  const uint8_t* f = noise();
+  for (size_t len = 2; len <= flr::L3_MAX; ++len) {
+    TEST_ASSERT_TRUE(n.sa.tx(f, len, n.curT));
+    const size_t before = n.delivered.size();
+    for (uint32_t ms = 0; ms < 3000 && n.delivered.size() == before; ms += 5)
+      n.step(n.curT + 5);
+    char msg[40];
+    snprintf(msg, sizeof(msg), "L3 length %u", (unsigned)len);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)(before + 1),
+                                     (uint32_t)n.delivered.size(), msg);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)len,
+                                     (uint32_t)n.delivered.back().size(), msg);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(f, n.delivered.back().data(),
+                                          (uint32_t)len, msg);
+  }
+  TEST_ASSERT_EQUAL_UINT32(511, (uint32_t)n.delivered.size());  // once each
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+  TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.ta.stats().txFail);  // loss happened
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.tb.stats().txFail);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.sa.stats().txRetries);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.sb.stats().nakSent);
+  // Nothing below the minimum left either sender (it would never
+  // arrive), and nothing above the FLRC frame did either.
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n.ta.shortSends);
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n.tb.shortSends);
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n.ta.longSends);
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n.tb.longSends);
+  for (const auto* rx : {&n.sbRx, &n.saRx})
+    for (const auto& p : *rx) {
+      TEST_ASSERT_GREATER_OR_EQUAL_UINT32(6, (uint32_t)p.size());
+      TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)p.size());
+    }
+}
+
+// One crafted DATA-FRAG straight into B's session (A is not involved).
+static void feedSb(MinFrameNode& n, uint16_t seq, uint8_t idx, uint8_t cnt,
+                   const uint8_t* d, size_t dn) {
+  uint8_t wire[131];
+  const size_t w = mkFrag(seq, idx, cnt, d, dn, wire, sizeof(wire));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(6, (uint32_t)w);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)w);
+  n.sb.onPdu(wire, w, n.curT);
+  n.curT += 5;
+}
+
+// 9. P-30. Placement rule (core/fragmenter.cpp): the reassembler sizes a slot
+//    from its full fragments and puts the last one at (cnt-1) * size; a
+//    last fragment arriving before any full one is not stored. Frames of
+//    122-byte and 123-byte fragments, two of them in the receiver at a
+//    time with their fragments interleaved and the last one first (which
+//    the NAK then brings back), reassemble byte-exact with no meta
+//    conflict.
+static void test_min6_mixed_budgets_last_fragment_first() {
+  MinFrameNode n;
+  n.init(6, 123);
+  const uint8_t* f = noise();
+  struct Shape { size_t len, budget; };
+  // Seq order. 122-byte budgets (L mod 123 == 1, section 6) alternate
+  // with 123-byte ones, two frames per pair.
+  static const Shape shapes[8] = {
+      {124, 122}, {245, 123},  // 122 + 2 | 123 + 122
+      {125, 123}, {247, 122},  // 123 + 2 | 122 + 122 + 3
+      {300, 123}, {370, 122},  // 123 + 123 + 54 | 122 * 3 + 4
+      {493, 122}, {492, 123},  // 122 * 4 + 5 | 123 * 4 (a full-size last one)
+  };
+  for (size_t p = 0; p < 4; ++p) {
+    const Shape& a = shapes[2 * p];
+    const Shape& b = shapes[2 * p + 1];
+    const uint8_t cntA = (uint8_t)((a.len + a.budget - 1) / a.budget);
+    const uint8_t cntB = (uint8_t)((b.len + b.budget - 1) / b.budget);
+    const uint16_t seqA = (uint16_t)(2 * p + 1), seqB = (uint16_t)(2 * p + 2);
+    const uint8_t lastA = (uint8_t)(cntA - 1), lastB = (uint8_t)(cntB - 1);
+    // The last fragment of each frame arrives before any full one.
+    feedSb(n, seqA, lastA, cntA, f + lastA * a.budget,
+           a.len - lastA * a.budget);
+    feedSb(n, seqB, lastB, cntB, f + lastB * b.budget,
+           b.len - lastB * b.budget);
+    // The full ones, interleaved.
+    for (uint8_t i = 0; i < lastA || i < lastB; ++i) {
+      if (i < lastA) feedSb(n, seqA, i, cntA, f + i * a.budget, a.budget);
+      if (i < lastB) feedSb(n, seqB, i, cntB, f + i * b.budget, b.budget);
+    }
+    TEST_ASSERT_EQUAL_UINT32(2 * (uint32_t)p, (uint32_t)n.delivered.size());
+    // What the NAK brings back: now it has a size to sit behind.
+    feedSb(n, seqA, lastA, cntA, f + lastA * a.budget,
+           a.len - lastA * a.budget);
+    feedSb(n, seqB, lastB, cntB, f + lastB * b.budget,
+           b.len - lastB * b.budget);
+    TEST_ASSERT_EQUAL_UINT32(2 * ((uint32_t)p + 1),
+                             (uint32_t)n.delivered.size());
+  }
+  for (size_t k = 0; k < 8 && k < n.delivered.size(); ++k) {
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)shapes[k].len,
+                             (uint32_t)n.delivered[k].size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[k].data(),
+                                  (uint32_t)shapes[k].len);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
+  TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().rxDups);
+  TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().rxStale);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_min6_ack_is_6_bytes_zero_padded);
@@ -318,5 +461,7 @@ int main() {
   RUN_TEST(test_min0_one_byte_frame_delivered);
   RUN_TEST(test_decode_padded_ack_strict);
   RUN_TEST(test_decode_padded_empty_nak_strict);
+  RUN_TEST(test_min6_every_length_under_loss);
+  RUN_TEST(test_min6_mixed_budgets_last_fragment_first);
   return UNITY_END();
 }

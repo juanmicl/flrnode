@@ -15,6 +15,13 @@ class MockTransport : public flr::Transport {
   // is what the SX1280 does with a sub-6-byte FLRC payload.
   void setMinFrameLen(uint8_t m) { minFrameLen_ = m; }
   uint8_t minFrameLen() const override { return minFrameLen_; }
+  // Sender pacing limits, like Transport::maxInFlight() and
+  // peerTurnaroundMs() (FlrcTransport: 1 and 3). Context: tests.
+  // Blocking: never. Failure: none.
+  void setMaxInFlight(uint8_t n) { maxInFlight_ = n; }
+  uint8_t maxInFlight() const override { return maxInFlight_; }
+  void setPeerTurnaroundMs(uint32_t ms) { peerTurnaroundMs_ = ms; }
+  uint32_t peerTurnaroundMs() const override { return peerTurnaroundMs_; }
 
   bool begin() override { return peer_ != nullptr; }
 
@@ -62,4 +69,6 @@ class MockTransport : public flr::Transport {
   size_t dropEvery_ = 0;
   size_t sentCount_ = 0;
   uint8_t minFrameLen_ = 0;
+  uint8_t maxInFlight_ = 8;
+  uint32_t peerTurnaroundMs_ = 0;
 };

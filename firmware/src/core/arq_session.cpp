@@ -11,6 +11,11 @@ void ArqSession::reasmDeliver_(void* ctx, const uint8_t* d, size_t n) {
 
 void ArqSession::begin(Transport* t, uint32_t nowMs, uint16_t seedSeq) {
   t_ = t;
+  // Sender pacing (5.1): the transport's limits, read once. One that
+  // declares no in-flight bound still gets a frame at a time.
+  maxInFlight_ = t->maxInFlight() < 1 ? 1 : t->maxInFlight();
+  peerTurnaroundMs_ = t->peerTurnaroundMs();
+  notBeforeMs_ = nowMs;  // nobody has held the turn so far
   nextSeq_ = seedSeq;
   lastCum_ = 0;
   allocCounter_ = 0;
@@ -83,6 +88,38 @@ void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
   f.lastSendMs[idx] = nowMs;
 }
 
+bool ArqSession::peerDue_(uint32_t nowMs) const {
+  return (int32_t)(uint32_t)(nowMs - notBeforeMs_) >= 0;
+}
+
+uint8_t ArqSession::startedCount_() const {
+  uint8_t n = 0;
+  for (const auto& f : win_)
+    if (f.seq != 0 && f.started) ++n;
+  return n;
+}
+
+void ArqSession::startFrame_(TxFrame& f, uint32_t nowMs) {
+  f.started = true;
+  stats_.txFrags += f.cnt;
+  for (uint8_t i = 0; i < f.cnt; ++i) sendFragment_(f, i, false, nowMs);
+}
+
+void ArqSession::startPending_(uint32_t nowMs) {
+  for (;;) {
+    if (startedCount_() >= maxInFlight_ || !peerDue_(nowMs)) return;
+    // Oldest allocation first: a younger frame never jumps the queue.
+    TxFrame* next = nullptr;
+    for (auto& f : win_)
+      if (f.seq != 0 && !f.started &&
+          (next == nullptr ||
+           (int32_t)(uint32_t)(f.allocOrder - next->allocOrder) < 0))
+        next = &f;
+    if (next == nullptr) return;
+    startFrame_(*next, nowMs);
+  }
+}
+
 bool ArqSession::retransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs) {
   if (f.retries[idx] >= kMaxRetries) {
     dropFrame_(f);
@@ -90,7 +127,21 @@ bool ArqSession::retransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs) {
   }
   ++f.retries[idx];
   ++stats_.txRetries;
+  f.nakPending &= (uint16_t)~(1u << idx);  // any retransmission answers a NAK
   sendFragment_(f, idx, true, nowMs);
+  return true;
+}
+
+// One NAK-listed fragment: at once, unless the peer is still deaf from
+// transmitting the NAK, in which case tick() sends it once its turn
+// comes (the same retry either way).
+bool ArqSession::nakRetransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs) {
+  if (!peerDue_(nowMs)) {
+    f.nakPending |= (uint16_t)(1u << idx);
+    return true;
+  }
+  if (!retransmit_(f, idx, nowMs)) return false;  // frame dropped mid-NAK
+  f.covered |= (uint16_t)(1u << idx);
   return true;
 }
 
@@ -125,10 +176,14 @@ bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
                      [](void*, uint8_t, uint8_t, const uint8_t*, size_t) {},
                      nullptr, fragBudget_(len));
   f->covered = 0;
+  f->nakPending = 0;
+  f->started = false;
   memset(f->retries, 0, sizeof(f->retries));
   f->allocOrder = ++allocCounter_;
-  stats_.txFrags += f->cnt;
-  for (uint8_t i = 0; i < f->cnt; ++i) sendFragment_(*f, i, false, nowMs);
+  // Queued, nothing on air, no timers. It starts here only while the
+  // in-flight bound and the peer's turnaround allow it and no older
+  // frame is waiting; otherwise tick() starts it.
+  startPending_(nowMs);
   return true;
 }
 
@@ -191,20 +246,24 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
   if (!l2Decode(raw, len, &h, &pl, &pn)) return;
   if (h.ftype == L2_ACK) {
     retireAcked_(h.seq, (uint8_t)((h.fragIdx << 4) | h.fragCnt));
+    // The peer just transmitted and is deaf for its turnaround: the
+    // frame this ACK frees a place for starts in tick(), not before.
+    notBeforeMs_ = nowMs + peerTurnaroundMs_;
     return;
   }
   if (h.ftype == L2_NAK) {
+    notBeforeMs_ = nowMs + peerTurnaroundMs_;  // same, after its NAK
     for (size_t e = 0; e + 3 <= pn; e += 3) {
       const uint16_t seq = (uint16_t)((pl[e] << 8) | pl[e + 1]);
       const uint8_t mask = pl[e + 2];
       TxFrame* f = findBySeq_(seq);
-      if (f == nullptr) continue;
+      // A pending frame was never on air: there is nothing to repeat.
+      if (f == nullptr || !f->started) continue;
       for (uint8_t j = 0; j < 15 && j < f->cnt; ++j) {
         if (mask & (1u << j)) {
           // NAK retransmits REGARDLESS of covered (amended 5.1): the
           // listed fragment may have gone missing after being covered.
-          if (retransmit_(*f, j, nowMs)) f->covered |= (1u << j);
-          else return;  // frame dropped mid-NAK
+          if (!nakRetransmit_(*f, j, nowMs)) return;  // frame dropped mid-NAK
         }
       }
     }
@@ -253,8 +312,18 @@ void ArqSession::tick(uint32_t nowMs) {
   // (burst over, fragment genuinely lost) gets ONE NAK per episode.
   const RxReport aged = reasm_.agedNakReport(nowMs);
   if (aged.nakCount > 0) emitNak_(aged);
+  // Pacing (5.1): queued frames start, oldest first, while the in-flight
+  // bound and the peer's turnaround allow it. A frame that has not
+  // started has no timers, so the ladder below never sees it.
+  startPending_(nowMs);
   for (auto& f : win_) {
-    if (f.seq == 0) continue;
+    if (f.seq == 0 || !f.started) continue;
+    if (f.nakPending && peerDue_(nowMs)) {
+      // The peer's turn has come: send what its NAK asked for, deferred.
+      for (uint8_t j = 0; j < 15 && f.seq != 0; ++j)
+        if (f.nakPending & (1u << j)) nakRetransmit_(f, j, nowMs);
+      if (f.seq == 0) continue;  // the deferred retry exhausted the frame
+    }
     for (uint8_t i = 0; i < f.cnt; ++i) {
       uint32_t tmo = kRetryBaseMs << f.retries[i];
       if (tmo > kRetryCapMs) tmo = kRetryCapMs;
@@ -282,7 +351,9 @@ void ArqSession::onDelivered(DeliverCb cb, void* ctx) {
 void ArqSession::onTransportSendFailed(uint32_t nowMs) {
   TxFrame* oldest = nullptr;
   for (auto& f : win_) {
-    if (f.seq == 0) continue;
+    // Only a started frame was handed to the transport, so only one of
+    // those can own the failure.
+    if (f.seq == 0 || !f.started) continue;
     if (oldest == nullptr || f.allocOrder < oldest->allocOrder) oldest = &f;
   }
   if (oldest == nullptr) return;

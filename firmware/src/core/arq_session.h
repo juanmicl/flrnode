@@ -16,10 +16,20 @@ struct ArqStats {
 // Single-peer section 5 session: sender window + receiver reassembly.
 // All methods loop-context except onPdu (pump context). Timer math is
 // uint32 subtraction (wraparound-safe).
+//
+// Sender pacing (section 5.1). A frame queued in the window is PENDING
+// until it is STARTED: only then are its fragments handed to the
+// transport and its retry timers armed. A frame starts while fewer than
+// the transport's maxInFlight() frames are started and the peer's
+// peerTurnaroundMs() after its last ACK or NAK have elapsed, oldest
+// allocation first (from tx(), backlog promotion or tick()). With the
+// default limits (8 frames, 0 ms) every frame starts as it is queued.
 class ArqSession {
  public:
   using DeliverCb = void (*)(void*, const uint8_t*, size_t);
   // Context: setup. Blocking: never. seedSeq: test seam (P-11 wrap).
+  // Reads the transport's pacing limits (maxInFlight, clamped to at
+  // least 1; peerTurnaroundMs), so set them on the transport first.
   void begin(Transport* t, uint32_t nowMs);
   void begin(Transport* t, uint32_t nowMs, uint16_t seedSeq);
   // Set the per-fragment payload budget. Default 246 = the ESP-NOW frame
@@ -31,20 +41,29 @@ class ArqSession {
   // the transport's minimum frame: false + txTooBig++.
   // Window full: parks in the 4-frame backlog (drained in tick).
   // Backlog full: false + txWindowOverflow++ (never silent).
+  // The frame starts here only while the pacing limits allow; otherwise
+  // it waits in the window for tick() (nothing on air, no timers).
   // Context: loop. Blocking: one fragmentation burst + sends.
   bool tx(const uint8_t* frame, size_t len, uint32_t nowMs);
   // One raw PDU from the transport pump: DATA -> reassembler (+ ACK/NAK
   // emission per section 5.2 triggers), ACK -> retire window frames,
-  // NAK -> immediate retransmit of listed fragments. L2_CTRL drops.
+  // NAK -> retransmit of listed fragments: at once, or once the peer's
+  // turnaround has elapsed when it has not (tick sends it, counted as
+  // the same retry). After an ACK or NAK new frames wait out that
+  // turnaround. L2_CTRL drops.
   // Context: pump. Blocking: bounded by one frame.
   void onPdu(const uint8_t* raw, size_t len, uint32_t nowMs);
-  // Timer ladder (60 ms << retries, cap 500 ms, max 5 -> DROPPED),
-  // backlog promotion, receiver slot GC hand-off.
+  // Starts pending frames (pacing, oldest first), then the timer ladder
+  // (60 ms << retries, cap 500 ms, max 5 -> DROPPED) over STARTED frames
+  // only, deferred NAK retransmissions, backlog promotion, receiver slot
+  // GC hand-off.
   // Context: loop. Blocking: bounded by window contents.
   void tick(uint32_t nowMs);
   void onDelivered(DeliverCb cb, void* ctx);
   // Consumes the transport's send-failure flag as retry #1 of the
-  // oldest unacknowledged fragment (section 7.1). Context: pump.
+  // oldest STARTED frame's first unacknowledged fragment (section 7.1):
+  // only a started frame was handed to the transport. Nothing is
+  // started: no-op. Context: pump.
   void onTransportSendFailed(uint32_t nowMs);
   const ArqStats& stats() const { return stats_; }
 
@@ -64,6 +83,9 @@ class ArqSession {
     uint8_t cnt = 0;
     uint32_t allocOrder = 0; // oldest-unacked tiebreak
     uint16_t covered = 0;    // fragments accounted by last ACK/NAK
+    uint16_t nakPending = 0; // NAK-listed fragments awaiting the peer's
+                             // turnaround (retransmitted by tick)
+    bool started = false;    // fragments handed to the transport
     uint8_t retries[15] = {0};
     uint32_t lastSendMs[15] = {0};
     uint8_t frame[L3_MAX];
@@ -81,10 +103,31 @@ class ArqSession {
   // byte on a transport with a minimum frame (section 6).
   // Context: loop/pump. Blocking: never. Failure: none.
   size_t fragBudget_(size_t len) const;
+  // True once the peer's turnaround after its last ACK or NAK to us has
+  // elapsed (wrap-safe). Context: loop/pump. Blocking: never. Failure:
+  // none.
+  bool peerDue_(uint32_t nowMs) const;
+  // Frames in the window that are started. Context: loop/pump.
+  // Blocking: never. Failure: none (0..kWindow).
+  uint8_t startedCount_() const;
+  // Hands a frame's fragments to the transport and arms its retry
+  // timers. Context: loop/pump. Blocking: one frame's sends.
+  // Failure: none (a refused send is the ladder's, as for any fragment).
+  void startFrame_(TxFrame& f, uint32_t nowMs);
+  // Starts pending frames, oldest allocation first, while fewer than
+  // maxInFlight_ are started and the peer's turnaround has elapsed.
+  // Context: loop/pump. Blocking: bounded by the window's sends.
+  // Failure: none; what cannot start stays pending.
+  void startPending_(uint32_t nowMs);
   bool enqueueWindow_(const uint8_t* frame, size_t len, uint32_t nowMs,
                       TxFrame* f);
   void sendFragment_(TxFrame& f, uint8_t idx, bool retry, uint32_t nowMs);
   bool retransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs);
+  // One NAK-listed fragment: retransmitted at once, or deferred to tick
+  // while the peer is deaf from sending the NAK. Context: pump/loop.
+  // Blocking: one send. Failure: false when the retry exhausted the
+  // frame (dropped); true otherwise, whether sent now or deferred.
+  bool nakRetransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs);
   void dropFrame_(TxFrame& f);
   void retireAcked_(uint16_t cumSeq, uint8_t bitmap);
   void promoteBacklog_(uint32_t nowMs);
@@ -94,6 +137,11 @@ class ArqSession {
 
   Transport* t_ = nullptr;
   size_t mtuPayload_ = 246;  // per-fragment budget (setMtuPayload)
+  // Sender pacing limits, read from the transport in begin().
+  uint8_t maxInFlight_ = 8;        // started frames allowed at once
+  uint32_t peerTurnaroundMs_ = 0;  // peer is deaf this long after it
+                                   // transmitted an ACK or NAK to us
+  uint32_t notBeforeMs_ = 0;       // no new transmission before (wrap-safe)
   TxFrame win_[kWindow];
   uint8_t backlog_[kBacklog][L3_MAX];
   uint16_t backlogLen_[kBacklog] = {0};

@@ -59,6 +59,17 @@ There is NO inner type byte and NO FCS. Integrity is RNS's own
    (0x7D followed by neither 0x5E nor 0x5D): raw byte kept, one
    resync counted. Oversize run: chunked drop, one resync per chunk.
 6. Inter-frame silence has no semantic. Back-to-back frames allowed.
+7. RX buffering: a bridge must take one maximum-size frame written in
+   a single burst (rule 4). How that is met depends on the host link.
+   - USB CDC (T3S3): the link has no baud rate to pace it and a
+     maximum-size wire frame arrives within about a millisecond, so the
+     driver buffer has to hold it. The ESP32 driver default of 256 B
+     truncated frames above ~250 B on the T3S3 (bench 2026-11-24); the
+     firmware sizes the RX and TX driver buffers to 2048 B.
+   - UART at 921600 baud (WEMOS D1 mini): the line itself paces a
+     maximum frame over 5.6-11 ms (514-1026 B, rule 4) and the bridge
+     drains the port on every loop pass. 512 B frames passed at the M2
+     bench (2026-09-28: 9 of 9 frames, two of them 512 B).
 
 Boot and error lines are emitted as raw (un-framed) ASCII on the
 same UART — before HDLC operation and on fatal paths. This is
@@ -138,14 +149,17 @@ CTRL event `frame_dropped`).
 ### 5.1 Sender state machine (per L3 frame)
 
 ```
-NEW → FRAGMENTED → IN_FLIGHT ── cumulative ACK ≥ SEQ ──► DONE
-                        │  ▲
-                        ▼  │
-                     RETRY_WAIT (per-fragment timers)
-                        │  retries > MAX_RETRIES
-                        ▼
-                     DROPPED (stats + CTRL event `frame_dropped`)
+NEW → FRAGMENTED → PENDING ──► IN_FLIGHT ── cumulative ACK ≥ SEQ ──► DONE
+                                    │  ▲
+                                    ▼  │
+                                 RETRY_WAIT (per-fragment timers)
+                                    │  retries > MAX_RETRIES
+                                    ▼
+                                 DROPPED (stats + CTRL event `frame_dropped`)
 ```
+
+PENDING is left in the same call unless the transport paces the sender
+(third bullet).
 
 - Window: **W = 8** frames IN_FLIGHT simultaneously (per sender, global).
   Sender MUST NOT emit a DATA-FRAG with SEQ > cumulative_ack + W (the
@@ -154,6 +168,28 @@ NEW → FRAGMENTED → IN_FLIGHT ── cumulative ACK ≥ SEQ ──► DONE
 - Per-fragment retransmission timer: `T_retry = 60 ms << retry_count`,
   capped at 500 ms. MAX_RETRIES = 5. Retransmit ONLY fragments not covered
   by the latest ACK/NAK bitmap, with RETRY flag set.
+- Sender pacing, for a transport whose `maxInFlight()` is below W or
+  whose `peerTurnaroundMs()` is above 0 (§7; FLRC declares 1 and 3 ms,
+  ESP-NOW the defaults). A frame admitted to the window is PENDING until
+  it is STARTED, and only a STARTED frame has its fragments handed to
+  the transport and its `T_retry` timers armed.
+  - A frame starts while fewer than `maxInFlight()` frames are started
+    and the peer's `peerTurnaroundMs()` have elapsed since the peer last
+    transmitted an ACK or NAK to this sender (a half-duplex peer is deaf
+    right after it transmits). Oldest allocation first, whether the
+    trigger is `tx()`, backlog promotion or the sender's periodic tick.
+  - A frame retired by an ACK, or DROPPED, frees its place; the next
+    pending frame starts on the next tick or the next `tx()`, never
+    inside ACK processing.
+  - A pending frame is invisible to `T_retry` and to NAKs. The
+    transport's send-failure signal (§7.1) belongs to the oldest STARTED
+    frame; with none started it is discarded.
+  - A fragment listed by a NAK is retransmitted at once or, while the
+    peer's turnaround is still running, by the first tick after it: one
+    retry either way. A timer retransmission made in the meantime
+    answers the NAK.
+  With the default limits (W and 0 ms) every frame starts as it is
+  queued and the sequence of transmissions is exactly the unpaced one.
 - DROPPED frames do NOT advance SEQ allocation; SEQ is per-frame, gaps are
   legal and expected (see §5.4).
 
@@ -185,13 +221,21 @@ like any other PDU.
 Sent immediately when receiver detects a gap: fragment with frag_idx > 0
 arrives for an unknown/partial SEQ inside its window.
 
+Second trigger, for a fragment lost with nothing behind it to reveal the
+gap: a partial frame whose slot has received no new fragment for more
+than `T_NAK_AGE` = 25 ms is NAKed with its full missing mask, on a
+fragment arrival or on the receiver's periodic tick. One NAK per loss
+episode: the trigger latches the slot until a new fragment of it
+arrives.
+
 ```
 PAYLOAD (3 bytes per entry, up to 4 entries):
   [seq:2][missing_mask:1]  — bit j set ⇒ fragment j missing
 ```
 
 Sender responds by retransmitting listed fragments (bypassing timers,
-respecting RETRY flag).
+respecting RETRY flag): at once, or once the peer's turnaround has
+elapsed on a paced transport (§5.1).
 
 The empty NAK (no entries, sent on window overflow, §5.4) has the same
 padded form on minimum-frame-length transports: `B0 00 00 00 00 00`,
@@ -213,6 +257,21 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
 - Wrap-around comparison is modular over 65536; SEQ 0 is skipped by
   senders to keep the "stale ⇔ SEQ ≤ rcv_cum" test unambiguous at boot
   (rcv_cum initializes to 0).
+- Fragment placement: a non-last fragment sets the slot's fragment size
+  to its own length and is stored at `frag_idx × size`; the last
+  fragment sits at `(frag_cnt − 1) × size`, and the frame's length is
+  `(frag_cnt − 1) × size` plus the last fragment's own length. A last
+  fragment that arrives before any full one has no size to sit behind:
+  it is not stored and its bit stays clear, so the NAK keeps asking for
+  it until it arrives again behind a full fragment (P-30).
+- Known limitation, pending a resync amendment: frames are identified
+  by position only, so a sender that restarts mid-stream (SEQ restarts
+  at 1) has every new frame read as stale, and stale is silent: that
+  direction delivers nothing, and the sender spends MAX_RETRIES on each
+  frame, until the receiver is reset as well. The receiver then
+  baselines on the first frame it completes, as it does when it
+  restarts alone; restarting the sender once more afterwards is
+  harmless (P-31).
 
 ### 5.5 Flow & error accounting (mandatory counters)
 
@@ -280,8 +339,10 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   boot). Rates 260/520/1040 kbps (config `rate`; the RadioLib br map is
   260/520/**1000** — "1040" names the BR_1_000_BW_1_2 pair, 1.04 Mbps).
   FEC on (CR 3/4, passed explicitly: the generic struct default is
-  invalid on SX1280). Preamble 16 bits, shaping 0.5, radio CRC 3 B (the
-  HDLC CRC-16 stays the frame-layer authority).
+  invalid on SX1280). Preamble 32 bits (16 lost about 1% of the packets
+  at a freshly re-armed receiver, bench 2026-11-24), shaping 0.5, radio
+  CRC 3 B (link reliability is the ARQ's, section 5: the serial framing
+  carries no FCS, section 2).
 - Sync word: exactly 4 bytes (RadioLib rejects other lengths); default
   `14 24 C5 A9`. The datasheet §16.4 PER trap is validated at init:
   MSB pair `0x8C38`/`0x630E` → MSB bytes swapped; LSB pair ≤ `0x3EFF`
@@ -290,7 +351,9 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
 - Init order (first failure aborts with the stage on the boot error
   line; the bridge stays up for CTRL diagnostics): SPI custom pins
   8 MHz → Module → `beginFLRC` → high-sensitivity → validated sync
-  word → CRC-3 → variable length 127 → DIO1 ISR → continuous RX.
+  word → CRC-3 → variable length 127 → DIO1 ISR → continuous RX. The DIO1
+  ISR only latches a flag and `pump()` does the radio work: RadioLib's
+  SPI busy-waits call `yield()`, which panics from an ISR on Arduino.
 - TX: static 8-frame FIFO (RadioLib has no internal send queue; ARQ
   bursts up to 5 fragments). `send()` refuses len > 127 (RadioLib only
   checks 255 — the 7-bit FLRC length header would wrap silently) and a
@@ -301,9 +364,41 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   raises RX_DONE with the right length for an FLRC payload shorter than
   6 bytes (one FLRC block) but never writes it into the data buffer, so
   such frames are lost silently. The transport reports it
-  (`minFrameLen()` = 6); L2 pads the ACK and the empty NAK to 6 B
-  (§5.2, §5.3) and reshapes fragmentation (§6). ESP-NOW reports no
-  minimum and its on-air bytes are unchanged.
+  (`minFrameLen()` = 6) and `send()` refuses shorter frames; L2 pads
+  the ACK and the empty NAK to 6 B (§5.2, §5.3) and reshapes
+  fragmentation (§6). ESP-NOW reports no minimum and its on-air bytes
+  are unchanged.
+- RX length restore: every RX re-arm sets variable length 127 first.
+  RadioLib's TX staging writes the sent length into the chip's
+  packet-length field and `startReceive()` leaves it there, so after a
+  TX of L bytes no frame longer than L was stored (RX_DONE with the
+  right length, data buffer unchanged; bench 2026-11-24).
+- Half-duplex turnaround, in two parts.
+  - Fragment to fragment: after a TX completes, the transport holds the
+    next TX for 2 ms (`kFlrcTurnaroundMs`). The far end reads the packet
+    and re-arms RX in loop context (about 2 ms). Sending about 2 ms
+    after TX_DONE, 8 of 21 multi-fragment frames needed a NAK round on
+    the bench (2026-11-25); with a hold of 1 ms or more none of 21 did.
+    The hold covers the gap between two fragments of ONE frame only.
+    The ACK is not held: it goes out as soon as possible and lands in
+    the sender's gap. Nor does the hold see frame boundaries: the
+    receiver is deaf again for 1.1-2 ms (standby, re-arm) right after it
+    transmits an ACK or NAK. Two 100 B frames written back-to-back
+    collided in 27 of 40 pairs with a 2 ms hold, in 1 of 40 with 3 ms,
+    in none with 4, 5 or 6 ms.
+  - Frame boundaries and ACK/NAK-triggered sends are paced by the ARQ
+    (§5.1), which can see them, with two values the transport reports:
+    - `maxInFlight()` = 1 (`kFlrcMaxInFlight`): one frame's fragments
+      in the radio queue at a time. The queue holds 8 PDUs and the
+      retry timer counts 60 ms from the hand-over, so with eight frames
+      handed over at once the fragments beyond the queue were not sent
+      until a retry and the queued ones went on air past their first
+      retry boundary: the bench saw 150 to 200 retries and 47 to 48 of
+      50 frames delivered (2026-11-25, 260 kbps), against 50 of 50 with
+      no retry while the host wrote one frame at a time.
+    - `peerTurnaroundMs()` = 3 ms (`kFlrcPeerTurnaroundMs`): after an
+      ACK or NAK from the peer, the sender waits this long before a new
+      frame or a NAK-listed retransmission.
 - LBT before every TX: instant RSSI with the chip in RX (CAD does not
   exist in FLRC); above **−66 dBm** (ETSI-derived at 12.5 dBm EIRP,
   docs/compliance.md) → backoff 1-15 random slots × 1 ms; give up after
@@ -403,7 +498,8 @@ commands.
 
 ---
 
-## 9. Conformance test matrix (IDs referenced by test/golden/)
+## 9. Conformance test matrix (IDs referenced by the native suites and
+test/test_hdlc_golden/golden/)
 
 | ID  | Scenario                                              | Expectation |
 |-----|-------------------------------------------------------|-------------|
@@ -430,12 +526,20 @@ commands.
 | P-21| ACK / empty NAK on a transport with MIN_FRAME 6 B       | sent as the 6-byte padded form (zero tail); both forms accepted; non-zero trailing bytes dropped |
 | P-22| L3 lengths 124/247/370/493 B on FLRC (MTU 127)          | budget 122 B for that frame, every PDU ≥ 6 B, delivered byte-exact (also after a lost tail) |
 | P-23| 1-byte L3 frame on a transport with MIN_FRAME 6 B       | rejected, `tx_too_big++`; delivered where there is no minimum |
+| P-24| Default transport limits (`maxInFlight` W, `peerTurnaroundMs` 0) | every frame starts as queued; the sequence of transmissions is the unpaced one |
+| P-25| `maxInFlight` 1, frames queued back-to-back (and through the backlog) | a frame is handed over only after the one before is ACKed, whole and oldest first |
+| P-26| `peerTurnaroundMs` 3 ms after an ACK or NAK           | next frame and NAK-listed fragment handed over 3 ms later, not 1 ms before; also across the `millis()` roll-over |
+| P-27| Pending frame, no ACK for the frame before it          | nothing on air while that frame climbs the ladder; starts only once it is DROPPED, its timers armed then |
+| P-28| Send-failure flag with no STARTED frame; NAK for a pending frame | no retry charged, nothing sent |
+| P-29| L3 lengths 2..512 B on FLRC under air loss both ways   | delivered once, byte-exact, every PDU 6..127 B, `meta_conflict` 0 |
+| P-30| 122-byte and 123-byte fragments interleaved, last fragment first | delivered byte-exact; a last fragment before any full one is not stored; `meta_conflict` 0 |
+| P-31| Sender restarts mid-stream (known limitation, §5.4)     | new frames are stale (`rx_stale++`), nothing delivered until the receiver is reset |
 
 ---
 
 ## Appendix A: Golden vector generator (commit its output)
 
-`test/golden/generate.py` (stdlib only). Run on any host; commit the
+`test/test_hdlc_golden/golden/generate.py` (stdlib only). Run on any host; commit the
 emitted `.txt` files. Tests MUST load these, never hand-type CRCs.
 
 ```python
@@ -499,6 +603,9 @@ print("golden vectors written")
 | T_retry base   | 60 ms    | ×2 per retry                   |
 | T_retry cap    | 500 ms   |                                |
 | MAX_RETRIES    | 5        | then DROPPED                   |
+| MAX_IN_FLIGHT  | 8 / 1    | frames handed to the transport at once: ESP-NOW / FLRC (§5.1) |
+| PEER_TURNAROUND| 0 / 3 ms | wait after an ACK or NAK from the peer: ESP-NOW / FLRC (§5.1) |
+| T_NAK_AGE      | 25 ms    | aged NAK trigger (§5.3)        |
 | T_slot_gc      | 5 s      | receiver slot GC               |
 | MTU (ESP-NOW)  | 250 B    | 246 B payload/frag             |
 | MTU (FLRC)     | 127 B    | 123 B payload/frag             |

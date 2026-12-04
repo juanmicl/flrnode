@@ -42,10 +42,11 @@ constexpr uint16_t kFlrcPreambleBits = 32;
 constexpr uint32_t kFlrcTurnaroundMs = 2;
 
 // Sender pacing (ArqSession reads both through Transport). The radio
-// queue holds 8 PDUs and one takes 8-13 ms on air, while the ARQ retry
-// timer (60 ms) counts from queueing: with 8 frames handed at once the
-// bench saw 202 tx retries for 50 frames and 47 of 50 delivered; one
-// frame in transit at a time, 0 retries and 50 of 50 (2026-11-25).
+// queue holds 8 PDUs and one occupies the radio for 8-13 ms (0.7-5.7 ms
+// of that on air at 260 kbps), while the ARQ retry timer (60 ms) counts
+// from queueing: with 8 frames handed at once the bench saw 202 tx
+// retries for 50 frames and 47 of 50 delivered; one frame in transit
+// at a time, 0 retries and 50 of 50 (2026-11-25).
 constexpr uint8_t kFlrcMaxInFlight = 1;
 // After the peer transmits its ACK or NAK it is deaf for 1.1-2 ms
 // (standby, re-arm): the next transmission waits this long.
