@@ -76,9 +76,9 @@ ETSI EN 300 328 / EU decision 2021/1067.
   live in `core/flrc_policy.h`. Preamble 32 bits: 16 bits lost about 1%
   of the packets at a freshly re-armed receiver. Minimum frame 6 bytes:
   the SX1280 stores no shorter FLRC payload, so L2 pads its short PDUs
-  on this tier (protocol.md sections 5-6). Turnaround hold 2 ms between
+  on this tier (protocol.md sections 5-6). Turnaround hold 1 ms between
   the fragments of a frame, plus one frame in transit at a time and a
-  3 ms wait after an ACK or NAK: the far end is deaf while it processes
+  1 ms wait after an ACK or NAK: the far end is deaf while it processes
   a packet and re-arms its receiver (protocol.md section 7.2).
 
 ## Channel plan

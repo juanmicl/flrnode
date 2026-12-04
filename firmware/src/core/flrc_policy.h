@@ -28,18 +28,21 @@ constexpr uint16_t kFlrcFreqDefault = 2440;
 // frame.
 constexpr uint16_t kFlrcPreambleBits = 32;
 // Turnaround hold: the next TX waits this long after TX_DONE is
-// serviced. Its job is the gap between two fragments of ONE frame: the
-// far end is still reading the packet and re-arming its RX (about
-// 2-2.5 ms of RadioLib SPI work in loop context). Bench 2026-11-24/25
-// (bridge, 260 kbps, 21 multi-fragment frames one at a time, 46
-// fragment transitions): no hold -> 26 tx retries and 8 NAK rounds,
-// 1 ms and 2 ms -> 0 and 0. Frame boundaries are NOT covered by it:
-// the receiver is deaf again right after it transmits its ACK, and two
-// 100 B frames written back-to-back collided in 27 of 40 pairs at
-// 2 ms (none from 4 ms). The ARQ paces those (kFlrcMaxInFlight,
-// kFlrcPeerTurnaroundMs): it can see frame boundaries. Costs about
-// 1 ms per fragment per ms of hold.
-constexpr uint32_t kFlrcTurnaroundMs = 2;
+// serviced. Its job is the gap between two fragments of ONE frame:
+// the far end is still reading the packet and re-arming its RX
+// (measured 2026-12-04 with the profiler build: 1.2 ms after an
+// 8-byte frame, 1.5 ms after 123 bytes or more). This side spends
+// 0.65 ms re-arming its own RX and 0.74-1.02 ms staging the next TX
+// before anything reaches the air, so 1 ms leaves about 0.9 ms of
+// margin. Bench 2026-11-25 (bridge, 260 kbps, 21 multi-fragment
+// frames one at a time, 46 fragment transitions): no hold -> 26 tx
+// retries and 8 NAK rounds, 1 ms and 2 ms -> 0 and 0. Frame
+// boundaries are NOT covered by it: the receiver is deaf again right
+// after it transmits its ACK, and two 100 B frames written
+// back-to-back collided in 27 of 40 pairs at a 2 ms hold (none from
+// 4 ms). The ARQ paces those (kFlrcMaxInFlight,
+// kFlrcPeerTurnaroundMs): it can see frame boundaries.
+constexpr uint32_t kFlrcTurnaroundMs = 1;
 
 // Sender pacing (ArqSession reads both through Transport). The radio
 // queue holds 8 PDUs and one occupies the radio for 8-13 ms (0.7-5.7 ms
@@ -48,9 +51,14 @@ constexpr uint32_t kFlrcTurnaroundMs = 2;
 // retries for 50 frames and 47 of 50 delivered; one frame in transit
 // at a time, 0 retries and 50 of 50 (2026-11-25).
 constexpr uint8_t kFlrcMaxInFlight = 1;
-// After the peer transmits its ACK or NAK it is deaf for 1.1-2 ms
-// (standby, re-arm): the next transmission waits this long.
-constexpr uint32_t kFlrcPeerTurnaroundMs = 3;
+// After the peer transmits its ACK or NAK it is deaf while it clears
+// and re-arms: 0.65 ms after a TX (measured 2026-12-04). Before the
+// next frame reaches the air this side also spends 1.2 ms reading the
+// ACK and 0.74 ms staging, so 1 ms keeps more than 2 ms of margin;
+// 3 ms was sized for an estimated 2-2.5 ms window. With both holds at
+// 1 ms the bench pair passed its gate at 260, 520 and 1040 kbps, and a
+// 512-byte frame took 20.5 ms at 1040 kbps instead of 24.8.
+constexpr uint32_t kFlrcPeerTurnaroundMs = 1;
 
 // Default 4-byte sync word. Passes the §16.4 trap clean (flrcSyncValidate).
 extern const uint8_t kFlrcSyncDefault[4];  // {0x14, 0x24, 0xC5, 0xA9}

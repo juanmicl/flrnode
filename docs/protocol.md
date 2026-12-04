@@ -169,7 +169,8 @@ PENDING is left in the same call unless the transport paces the sender
   capped at 500 ms. MAX_RETRIES = 5. Retransmit ONLY fragments not covered
   by the latest ACK/NAK bitmap, with RETRY flag set.
 - Sender pacing, for a transport whose `maxInFlight()` is below W or
-  whose `peerTurnaroundMs()` is above 0 (§7; FLRC declares 1 and 3 ms,
+  whose `peerTurnaroundMs()` is above 0 (§7; FLRC declares 1 frame and
+  1 ms,
   ESP-NOW the defaults). A frame admitted to the window is PENDING until
   it is STARTED, and only a STARTED frame has its fragments handed to
   the transport and its `T_retry` timers armed.
@@ -444,15 +445,16 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   right length, data buffer unchanged; bench 2026-11-24).
 - Half-duplex turnaround, in two parts.
   - Fragment to fragment: after a TX completes, the transport holds the
-    next TX for 2 ms (`kFlrcTurnaroundMs`). The far end reads the packet
-    and re-arms RX in loop context (about 2 ms). Sending about 2 ms
-    after TX_DONE, 8 of 21 multi-fragment frames needed a NAK round on
-    the bench (2026-11-25); with a hold of 1 ms or more none of 21 did.
-    The hold covers the gap between two fragments of ONE frame only.
-    The ACK is not held: it goes out as soon as possible and lands in
-    the sender's gap. Nor does the hold see frame boundaries: the
-    receiver is deaf again for 1.1-2 ms (standby, re-arm) right after it
-    transmits an ACK or NAK. Two 100 B frames written back-to-back
+    next TX for 1 ms (`kFlrcTurnaroundMs`). The far end reads the packet
+    and re-arms RX in loop context: 1.2 ms after an 8-byte frame, 1.5 ms
+    after 123 bytes or more (measured 2026-12-04). Without a hold, 8 of
+    21 multi-fragment frames needed a NAK round on the bench
+    (2026-11-25); with a hold of 1 ms or more none of 21 did. The hold
+    covers the gap between two fragments of ONE frame only. The ACK is
+    not held: it goes out as soon as possible and lands in the
+    sender's gap. Nor does the hold see frame boundaries: the receiver
+    is deaf again for 0.65 ms while it clears and re-arms, right after
+    it transmits an ACK or NAK. Two 100 B frames written back-to-back
     collided in 27 of 40 pairs with a 2 ms hold, in 1 of 40 with 3 ms,
     in none with 4, 5 or 6 ms.
   - Frame boundaries and ACK/NAK-triggered sends are paced by the ARQ
@@ -465,7 +467,7 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
       retry boundary: the bench saw 150 to 200 retries and 47 to 48 of
       50 frames delivered (2026-11-25, 260 kbps), against 50 of 50 with
       no retry while the host wrote one frame at a time.
-    - `peerTurnaroundMs()` = 3 ms (`kFlrcPeerTurnaroundMs`): after an
+    - `peerTurnaroundMs()` = 1 ms (`kFlrcPeerTurnaroundMs`): after an
       ACK or NAK from the peer, the sender waits this long before a new
       frame or a NAK-listed retransmission.
 - LBT before every TX: instant RSSI with the chip in RX (CAD does not
@@ -598,7 +600,7 @@ test/test_hdlc_golden/golden/)
 | P-23| 1-byte L3 frame on a transport with MIN_FRAME 6 B       | rejected, `tx_too_big++`; delivered where there is no minimum |
 | P-24| Default transport limits (`maxInFlight` W, `peerTurnaroundMs` 0) | every frame starts as queued; the sequence of transmissions is the unpaced one |
 | P-25| `maxInFlight` 1, frames queued back-to-back (and through the backlog) | a frame is handed over only after the one before is ACKed, whole and oldest first |
-| P-26| `peerTurnaroundMs` 3 ms after an ACK or NAK           | next frame and NAK-listed fragment handed over 3 ms later, not 1 ms before; also across the `millis()` roll-over |
+| P-26| `peerTurnaroundMs` (3 ms in the test) after an ACK or NAK | next frame and NAK-listed fragment handed over 3 ms later, not 1 ms before; also across the `millis()` roll-over |
 | P-27| Pending frame, no ACK for the frame before it          | nothing on air while that frame climbs the ladder; starts only once it is DROPPED, its timers armed then |
 | P-28| Send-failure flag with no STARTED frame; NAK for a pending frame | no retry charged, nothing sent |
 | P-29| L3 lengths 2..512 B on FLRC under air loss both ways   | delivered once, byte-exact, every PDU 6..127 B, `meta_conflict` 0 |
@@ -675,7 +677,7 @@ print("golden vectors written")
 | T_retry cap    | 500 ms   |                                |
 | MAX_RETRIES    | 5        | then DROPPED                   |
 | MAX_IN_FLIGHT  | 8 / 1    | frames handed to the transport at once: ESP-NOW / FLRC (§5.1) |
-| PEER_TURNAROUND| 0 / 3 ms | wait after an ACK or NAK from the peer: ESP-NOW / FLRC (§5.1) |
+| PEER_TURNAROUND| 0 / 1 ms | wait after an ACK or NAK from the peer: ESP-NOW / FLRC (§5.1) |
 | T_NAK_AGE      | 25 ms    | aged NAK trigger (§5.3)        |
 | T_slot_gc      | 5 s      | receiver slot GC               |
 | MTU (ESP-NOW)  | 250 B    | 246 B payload/frag             |
