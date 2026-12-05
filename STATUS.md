@@ -2,7 +2,43 @@
 
 Living state. Update after each session (AGENTS.md).
 
+## 2026-12-05: closed in order
+
+The owner closed FLRNode as a product after a market study of the same
+date: no gap as an independent product — WiFi on an ESP32 covers a fast
+licence-free link at a lower price, and LoRa covers range. The project
+stays as a working reference with its tests and its bench numbers, in
+maintenance (AGENTS.md, "Project status").
+
+State at closing:
+
+- Verified on the bench (LilyGO T3S3 pair without PA, about 2 m indoors,
+  2026-12-04 and 2026-12-05): two bridges facing each other pass at 260,
+  520 and 1040 kbps on air; delivered rate for the 255-frame set, median
+  104, 163 and 210 kbit/s; a CRC-16 on every L2 PDU and every L3 frame
+  (protocol v2), with faults injected on purpose and recovered; a node
+  that reboots alone resynchronises (20 of 20). Tests: 207 native cases,
+  12 build environments, 69 tests for the host CLI.
+- Not verified: range beyond 2 m; the ESP-NOW tier on hardware after
+  protocol v2; the ping-pong acceptance (98.8% on 2026-12-04 against
+  99%); a pair mixing protocol v1 and v2; the host installer and
+  `flrn doctor` on a clean machine.
+
+If someone picks it up, in order:
+
+1. Re-verify the ESP-NOW tier on the D1 mini and ESP32 boards.
+2. The range walk test at 260 and 1040 kbps (TEST-CHECKLIST step 4).
+3. The ping-pong acceptance (TEST-CHECKLIST step 2).
+4. The host installer gate (TEST-CHECKLIST Gate 3).
+
+Repository, public, on 2026-12-05: 3 stars, 0 forks, 0 issues; 40 local
+commits ahead of origin/master before the closing commits. Research
+notes of the market study, untracked:
+docs/internal/research/2026-12-05-landscape.md.
+
 ## Milestones
+
+M3 to M5: not reached, not planned (2026-12-05).
 
 - [x] M1 ESP-NOW ping-pong — CLOSED 2026-09-23, amended acceptance (see
       hardware results below)

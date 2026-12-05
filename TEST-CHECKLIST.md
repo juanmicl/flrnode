@@ -1,5 +1,8 @@
 # TEST-CHECKLIST: M3 acceptance (flrn CLI + config + persistence)
 
+Status (2026-12-05): the pending gates and steps below are not
+scheduled; the project is in maintenance (see STATUS.md).
+
 The human runs this on the bench and pastes results into STATUS.md.
 Time: ~30 min (plus one clean-OS installer run). M3 closes only when
 the gate results are pasted.

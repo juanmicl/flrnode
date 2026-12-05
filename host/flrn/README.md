@@ -1,8 +1,9 @@
 # flrn — FLRNode host CLI
 
 Command-line companion for [FLRNode](https://github.com/juanmicl/flrnode)
-bridges: encrypted radio links that carry [Reticulum](https://github.com/markqvist/Reticulum)
-traffic over cheap ESP32/ESP8266 hardware.
+bridges: radio links that carry [Reticulum](https://github.com/markqvist/Reticulum)
+traffic over cheap ESP32/ESP8266 hardware. The encryption is Reticulum's,
+end to end.
 
 ## Install
 

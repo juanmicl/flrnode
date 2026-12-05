@@ -7,28 +7,45 @@ the next agent needs, fix or add it in the same session. Human handles
 all hardware by default (see Bench rules); you handle code, tests, docs,
 and automation.
 
+## Project status (2026-12-05)
+
+FLRNode is a maintenance project. A market study of 2026-12-05 found no
+gap for it as an independent product: WiFi on an ESP32 covers a fast
+licence-free link at a lower price, and LoRa covers range. The code stays
+as a working reference with its tests and its bench numbers. An agent
+adds no new features, keeps the tests green, and keeps every statement in
+the docs true to a dated run in STATUS.md.
+
 ## Mission
 
-FLRNode turns cheap ESP32/ESP8266 boards (+ optional SX1280 modules) into
-high-speed, encrypted radio links for the Reticulum Network Stack (RNS).
+FLRNode is a working reference implementation of a point-to-point 2.4
+GHz radio link with guaranteed delivery (a transport-agnostic link
+layer; ESP-NOW and FLRC transports; an HDLC bridge for RNS; the host CLI
+`flrn`).
 
-Tagline: "The encrypted radio link for makers: $12 a node, up to 1 Mbps
-and 2 km, no license."
+Tagline: "A point-to-point 2.4 GHz radio link with guaranteed delivery:
+an interface for Reticulum, or a transparent serial pipe. Maintenance
+project."
 
 Two transports, one core:
 
-- **ESP-NOW tier** (today, zero extra hardware): any ESP32/ESP8266, ~100-300 m
-- **FLRC tier** (SX1280 via SPI/RadioLib): 260/520/1040 kbps, FEC, 0.5-2 km
+- **ESP-NOW tier** (zero extra hardware): any ESP32/ESP8266. Closed M1
+  and M2 on the D1 mini pair; not re-verified after protocol v2.
+- **FLRC tier** (SX1280 via SPI/RadioLib): 260/520/1040 kbps on air;
+  delivered 104-210 kbit/s on the T3S3 pair at about 2 m indoors; range
+  not measured beyond the bench.
 
-Killer apps: Sideband / MeshChat / NomadNet over RNS (end-to-end crypto),
-transparent serial pipe, future Meshtastic 2.4G bridge.
+Uses: an interface for Reticulum, or a transparent serial pipe. The FLRC
+link has no encryption of its own; Reticulum encrypts end to end.
 
-## North-star metrics (every decision serves these)
+## Maintenance rules
 
-1. A non-expert goes from "board in drawer" to "encrypted chat working" in
-   under 10 minutes (web flasher + one-line host installer).
-2. Measured, published benchmarks (nobody else measures; we do).
-3. Weekly releases, every issue answered < 24h.
+1. Tests stay green: `pio test -e native`, `pio test -e native_flrc`,
+   every `pio run` environment, flrn's pytest.
+2. Docs stay true: every published number comes from a dated bench run in
+   STATUS.md; a claim that was never measured is not made.
+3. Nothing new without a dated need: an issue or a request from someone
+   who will use it.
 
 ## Repo layout (target)
 
@@ -46,7 +63,7 @@ flrnode/
 │   └── reticulum.conf.example
 ├── flasher/             # web flasher (esptool-js) — static site (M5; empty today)
 ├── docs/                # protocol.md (normative), wiring.md, compliance.md,
-│                        #   host-setup.md; benchmarks.md and ES versions pending
+│                        #   host-setup.md; benchmarks.md was never written
 ├── scripts/             # bridge_gate2.py, flrpong.py, bench_monitor.sh, install.sh
 ├── STATUS.md            # living state — UPDATE THIS after each session
 └── TEST-CHECKLIST.md    # hardware steps the human must run (you write these)
@@ -119,6 +136,8 @@ Band: 2400-2483.5 MHz, ETSI EN 300 328 / EU decision 2021/1067.
   protocols.
 
 ## Board matrix & wiring (verify against docs/wiring.md)
+
+Verified on the bench after protocol v2: the T3S3 pair only.
 
 | Board | MCU | Transport | Notes |
 | --- | --- | --- | --- |
@@ -234,17 +253,19 @@ protocol.md section 7.2 has the details):
   queued.
 - Host installer (`curl -sSL flrnode.sh | sh`): installs rns (`pip install
   rns`), writes a reticulum.conf with the SerialInterface block for the
-  detected port, starts rnsd, prints the Sideband next step.
+  detected port, starts rnsd, prints the Sideband next step. The
+  clean-machine gate never ran (M3).
 - SerialInterface block must set port speed 921600.
 
 ## Web flasher
 
-Static site in /flasher using esptool-js (browser WebSerial). Board
-auto-detect via USB VID/PID, firmware selection, progress UI, works on
-Chrome/Edge over WebSerial. No build step required to serve (plain
-static files). Add boards to the manifest, not to the code.
+Not started (M5). Intended design: static site in /flasher using
+esptool-js (browser WebSerial). Board auto-detect via USB VID/PID,
+firmware selection, progress UI, works on Chrome/Edge over WebSerial.
+No build step required to serve (plain static files). Add boards to the
+manifest, not to the code.
 
-## Milestones (pick the lowest incomplete; update STATUS.md)
+## Milestones (closed as a product 2026-12-05; update STATUS.md)
 
 - [x] M1 ESP-NOW ping-pong — closed 2026-09-23 on the D1 mini pair with
       amended acceptance (0 send failures, 100% forward delivery, >= 99%
@@ -254,7 +275,7 @@ static files). Add boards to the manifest, not to the code.
       ran on one bench PC with two isolated RNS instances; results in
       STATUS.md).
 - [ ] M3 flrn CLI complete + host installer + doctor (code complete,
-      gates pending: TEST-CHECKLIST.md).
+      gates pending: TEST-CHECKLIST.md). Not reached, not planned.
 - [ ] M4 FLRC transport (needs SX1280 hardware): fragmentation/ARQ,
       benchmarks 260/520/1040 kbps at 10/50/100/500/1000 m. Bench
       2026-12-04: the bridge pair gate PASSES at 260, 520 and 1040
@@ -262,8 +283,10 @@ static files). Add boards to the manifest, not to the code.
       resyncs (20/20 after the reboot); the ping-pong acceptance
       (>= 99% round trip) FAILED that day with 98.8%, after 1000/1000
       and 993/1000 on 2026-11-24. Open: that loss on quick replies,
-      the walk test and the benchmark matrix (STATUS.md).
-- [ ] M5 Web flasher + launch assets (README ES/EN, GIF, benchmark table).
+      the walk test and the benchmark matrix (STATUS.md). Not reached,
+      not planned.
+- [ ] M5 Web flasher + launch assets (README ES/EN, GIF, benchmark
+      table). Not reached, not planned.
 
 When a milestone needs physical hardware, write the exact steps in
 TEST-CHECKLIST.md (flash commands, what to observe, what numbers to
@@ -352,7 +375,7 @@ into STATUS.md.
   Exercise a lone reboot on purpose before calling a flow robust
   (TEST-CHECKLIST step 3 has the procedure).
 
-## Benchmarks format (docs/benchmarks.md)
+## Benchmarks format (docs/benchmarks.md; never written)
 
 Table per rate: distance, LOS/urban, RSSI avg/min, throughput UDP,
 latency p50/p95, frame loss %. Every row = one real measurement session,
