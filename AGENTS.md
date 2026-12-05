@@ -126,7 +126,8 @@ flrnode/
 Band: 2400-2483.5 MHz, ETSI EN 300 328 / EU decision 2021/1067.
 
 - Max EIRP **20 dBm (100 mW) including antenna gain**. Default TX power
-  12.5 dBm (SX1280 hardware max) with 2 dBi antenna = OK.
+  12 dBm, the firmware clamp (`flr::kFlrcMaxPower`; the chip ceiling is
+  13 dBm), so 14 dBm EIRP with a 2 dBi antenna = OK.
 - Config UI must NEVER offer settings that exceed EIRP. If user sets antenna
   gain > 7.5 dBi, firmware must auto-reduce TX power and warn.
 - LBT/CSMA kept always-on (adaptive equipment requirement).
