@@ -5,12 +5,15 @@
 namespace flr {
 
 constexpr size_t L3_MAX = 512;  // protocol.md section 4: reject above
+// The WIRE frame an on-air sender fragments and every buffer holds:
+// the L3 frame plus its CRC-16 trailer (protocol v2).
+constexpr size_t L3_WIRE_MAX = L3_MAX + 2;
 
 // Per-fragment delivery: (idx, cnt, slice, sliceLen), idx ascending.
 using FragSink = void (*)(void*, uint8_t idx, uint8_t cnt, const uint8_t*,
                           size_t);
 
-// Split one L3 frame into fragments of mtuPayload bytes (all full
+// Split one L3 wire frame into fragments of mtuPayload bytes (all full
 // except the last; protocol.md section 6). Context: any. Blocking:
 // O(len). Failure: returns 0 on null/oversize args, mtuPayload == 0,
 // or a fragment count that would exceed 15.
@@ -19,7 +22,10 @@ uint8_t fragSplit(const uint8_t* frame, size_t len, FragSink sink, void* ctx,
 
 // ---- RX half (added by M2 Task 4) ----
 
-enum class FragRx { STALE, ACCEPTED, OVERFLOW, META_CONFLICT, ACCEPTED_DUP };
+enum class FragRx {
+  STALE, ACCEPTED, OVERFLOW, META_CONFLICT, ACCEPTED_DUP,
+  CRC_FAIL  // completion rejected by the verifier (P-36): ordinary loss
+};
 
 // One coherent post-RX readout for ACK bitmap + NAK list. The
 // reassembler never transmits; the owning ArqSession interrogates it
@@ -38,8 +44,17 @@ struct RxReport {
 class Reassembler {
  public:
   using Deliver = void (*)(void*, const uint8_t*, size_t);
+  // Completion verification (protocol v2, P-36): called with the whole
+  // reassembled wire frame when its last missing fragment lands, BEFORE
+  // anything reports the frame. False = the slot restarts empty (an
+  // ordinary loss the ARQ recovers).
+  using Verify = bool (*)(void*, const uint8_t*, size_t);
   // Context: setup. Blocking: never. Failure: none; resets all state.
   void begin(Deliver d, void* ctx);
+  // Register the completion verifier (nullptr = no check, so simple
+  // test setups compile unchanged). Context: setup. Blocking: never.
+  // Failure: none.
+  void onVerify(Verify v, void* ctx);
   // Context: loop. Blocking: O(1). Frees slots idle > 5 s; runs the
   // GC-advance (section 6 amendment) and delivery pass.
   void tick(uint32_t nowMs);
@@ -49,7 +64,9 @@ class Reassembler {
   // wipes the slots first), ACCEPTED (stored; may still be incomplete),
   // OVERFLOW (outside the POST-baseline window; caller emits empty NAK,
   // or on RETRY an ACK with the slot wipe), META_CONFLICT
-  // (arriving fragmentation won; slot reset; caller counts).
+  // (arriving fragmentation won; slot reset; caller counts), CRC_FAIL
+  // (the completing frame failed verification; slot restarted empty;
+  // caller counts).
   // Pre-baseline (rebooting receiver) nothing overflows: the first
   // completion baselines rcvCum wherever the live sender is.
   FragRx onFragment(uint16_t seq, uint8_t idx, uint8_t cnt,
@@ -93,7 +110,7 @@ class Reassembler {
     uint16_t lastLen = 0;
     uint32_t lastTouchMs = 0;
     bool agedNakLatch = false;  // aged NAK fired since lastTouchMs
-    uint8_t buf[L3_MAX];
+    uint8_t buf[L3_WIRE_MAX];   // the wire frame: L3 bytes + CRC trailer
   };
   Slot* findSlot_(uint16_t seq);
   Slot* allocSlot_(uint16_t seq, uint32_t nowMs);
@@ -111,6 +128,8 @@ class Reassembler {
   bool completedSince_ = false;  // 5.2 ACK trigger latch (takeCompleted)
   Deliver deliver_ = nullptr;
   void* dctx_ = nullptr;
+  Verify verify_ = nullptr;   // completion check; nullptr = none
+  void* vctx_ = nullptr;
 };
 
 }  // namespace flr

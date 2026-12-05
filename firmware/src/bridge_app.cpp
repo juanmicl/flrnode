@@ -12,7 +12,7 @@ BridgeApp::BridgeApp(Transport& t, void* sinkCtx, ByteSink sink,
 
 void BridgeApp::begin(uint32_t nowMs) {
   nowMs_ = nowMs;
-  arq_.setMtuPayload(mtuPayload_);  // before begin: FLRC passes 123
+  arq_.setMtuPayload(mtuPayload_);  // before begin: FLRC passes 121
   arq_.begin(&t_, nowMs);
   arq_.onDelivered(&BridgeApp::onDelivered_, this);
   def_.begin(&BridgeApp::onSerialFrame_, this);
@@ -70,14 +70,15 @@ void BridgeApp::handleCtrl_(const uint8_t* payload, size_t n) {
     } else {
       snprintf(rssi, sizeof(rssi), "%d", ts.lastRssi);
     }
-    char line[512];  // pinned 18-key stats schema (M4 v2); ~40 B worst-
-                     // case head-room remains at the longest locale-free
-                     // rendering of all counters
+    char line[512];  // pinned 20-key stats schema (v2); the two CRC
+                     // counters fit with ~20 B of head-room at the
+                     // longest locale-free rendering of all counters
     snprintf(line, sizeof(line),
         "{\"stats\":{\"tx_frames\":%lu,\"tx_frags\":%lu,\"tx_retries\":%lu,"
         "\"tx_dropped\":%lu,\"tx_too_big\":%lu,\"tx_window_overflow\":%lu,"
         "\"meta_conflict\":%lu,\"rx_frags\":%lu,\"rx_delivered\":%lu,"
         "\"rx_dups\":%lu,\"rx_stale\":%lu,\"rx_window_overflow\":%lu,"
+        "\"rx_crc_fail\":%lu,\"rx_frame_fail\":%lu,"
         "\"nak_sent\":%lu,\"ack_sent\":%lu,"
         "\"o_dropped\":%lu,\"lbt_giveup\":%lu,\"airtime_ms\":%lu,"
         "\"rssi\":%s}}",
@@ -87,6 +88,7 @@ void BridgeApp::handleCtrl_(const uint8_t* payload, size_t n) {
         (unsigned long)s.metaConflict, (unsigned long)s.rxFrags,
         (unsigned long)s.rxDelivered, (unsigned long)s.rxDups,
         (unsigned long)s.rxStale, (unsigned long)s.rxWindowOverflow,
+        (unsigned long)s.rxCrcFail, (unsigned long)s.rxFrameFail,
         (unsigned long)s.nakSent, (unsigned long)s.ackSent,
         (unsigned long)oDropped_, (unsigned long)ts.lbtGiveup,
         (unsigned long)ts.airtimeMs, rssi);

@@ -11,7 +11,7 @@ Mirrors the reviewed firmware exactly:
   "effective":<n>} on numeric / bare {"ok":true} on pmk; errors
   unknown_key / unsupported_transport / write_only / bad_value /
   unknown_cmd (fw != m3 answers unknown_cmd to every get/set).
-- stats reply: the 14-key schema in canonical order (stats_omit drops
+- stats reply: the 20-key schema in canonical order (stats_omit drops
   keys to test the "-" fill).
 - DATA frames (flag/escape/flag, NO FCS) are forwarded to the paired
   bridge (FakeBridgePair wires them) — drop_after stops forwarding
@@ -42,7 +42,8 @@ ESC_MASK_PAIRS = {0x5E: 0x7E, 0x5D: 0x7D}
 STATS_KEYS = (
     "tx_frames", "tx_frags", "tx_retries", "tx_dropped", "tx_too_big",
     "tx_window_overflow", "meta_conflict", "rx_frags", "rx_delivered",
-    "rx_dups", "rx_stale", "rx_window_overflow", "nak_sent", "ack_sent",
+    "rx_dups", "rx_stale", "rx_window_overflow", "rx_crc_fail",
+    "rx_frame_fail", "nak_sent", "ack_sent",
     "o_dropped", "lbt_giveup", "airtime_ms", "rssi",
 )
 

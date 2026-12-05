@@ -477,14 +477,15 @@ def test_scan_skips_malformed_boot_channel():
 
 
 def test_stats_v2_keys():
-    """18-key schema: the 4 new counters flow; rssi null renders as an
+    """20-key schema: the two CRC counters flow; rssi null renders as an
     en dash (ESP-NOW bridges report no RSSI); a real RSSI flows
     through on an FLRC bridge."""
     pair = FakeBridgePair()
     ports = pair.start()
     from flrn.commands.stats import stats
     s = stats(ports[0])
-    assert len(s) == 18
+    assert len(s) == 20
+    assert s["rx_crc_fail"] == 0 and s["rx_frame_fail"] == 0
     assert s["o_dropped"] == 0 and s["lbt_giveup"] == 0
     assert s["airtime_ms"] == 0
     assert s["rssi"] == "\u2013"          # JSON null -> dash

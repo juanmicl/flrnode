@@ -7,7 +7,7 @@ namespace flr {
 uint8_t fragSplit(const uint8_t* frame, size_t len, FragSink sink, void* ctx,
                   size_t mtuPayload) {
   if (frame == nullptr || sink == nullptr) return 0;
-  if (len == 0 || len > L3_MAX) return 0;
+  if (len == 0 || len > L3_WIRE_MAX) return 0;  // wire bound: L3 + trailer
   if (mtuPayload == 0) return 0;
   // Overflow-free ceil: len + mtuPayload - 1 could wrap size_t for a
   // large caller-supplied mtuPayload; divide-then-add cannot.
@@ -28,6 +28,11 @@ void Reassembler::begin(Deliver d, void* ctx) {
   deliver_ = d; dctx_ = ctx; rcvCum_ = 0; haveBase_ = false;
   completedSince_ = false;
   for (auto& s : slots_) { s.cnt = 0; s.agedNakLatch = false; }
+}
+
+void Reassembler::onVerify(Verify v, void* ctx) {
+  verify_ = v;
+  vctx_ = ctx;
 }
 void Reassembler::tick(uint32_t nowMs) {
   // GC: aged PARTIAL slots are discarded. Aged COMPLETE slots are kept —
@@ -169,17 +174,43 @@ FragRx Reassembler::onFragment(uint16_t seq, uint8_t idx, uint8_t cnt,
   // completeness still waits for the re-received tail (converges, P-05).
   if (idx + 1 == cnt && cnt > 1) {
     if (s->fragSize == 0) return FragRx::ACCEPTED;      // unplaceable yet
-    if ((size_t)(cnt - 1) * s->fragSize + n > L3_MAX) return FragRx::ACCEPTED;
+    if ((size_t)(cnt - 1) * s->fragSize + n > L3_WIRE_MAX)
+      return FragRx::ACCEPTED;
     memcpy(s->buf + (size_t)(cnt - 1) * s->fragSize, data, n);
     s->lastLen = (uint16_t)n;
   } else {
     s->fragSize = (uint16_t)n;                           // full fragment
-    if ((size_t)idx * n + n > L3_MAX) return FragRx::ACCEPTED;
+    if ((size_t)idx * n + n > L3_WIRE_MAX) return FragRx::ACCEPTED;
     memcpy(s->buf + (size_t)idx * n, data, n);
     if (cnt == 1) s->lastLen = (uint16_t)n;
   }
   s->recvBits |= (uint16_t)(1u << idx);
-  if (s->recvBits == (uint16_t)((1u << s->cnt) - 1)) completedSince_ = true;
+  if (s->recvBits == (uint16_t)((1u << s->cnt) - 1)) {
+    // Completion verification (protocol v2, P-36), BEFORE anything
+    // reports the frame: a bad trailer clears the slot (it must receive
+    // every fragment again), leaves the completion latch alone and
+    // never reaches tryAdvance_ — the ordinary gap/aged NAK brings the
+    // fragments back.
+    const size_t total = (s->cnt == 1)
+        ? s->lastLen
+        : (size_t)(s->cnt - 1) * s->fragSize + s->lastLen;
+#if defined(FLR_FAULT_FRAME_CRC_EVERY) && defined(ARDUINO)
+    // FLR_FAULT_FRAME_CRC_EVERY=n: every n-th completion flips one byte
+    // in the middle of the reassembly buffer — the bench expects
+    // rx_frame_fail to count it and the ARQ to recover (P-36 path).
+    static uint32_t completions = 0;
+    if ((FLR_FAULT_FRAME_CRC_EVERY) > 0 &&
+        ++completions % (FLR_FAULT_FRAME_CRC_EVERY) == 0)
+      s->buf[total / 2] ^= 0xFF;
+#endif
+    if (verify_ != nullptr && !verify_(vctx_, s->buf, total)) {
+      s->recvBits = 0;
+      s->fragSize = 0;
+      s->lastLen = 0;
+      return FragRx::CRC_FAIL;
+    }
+    completedSince_ = true;
+  }
   tryAdvance_();
   return outcome;
 }

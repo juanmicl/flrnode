@@ -103,13 +103,16 @@ static void checkStatsReply(Pair& p) {
   auto frames = p.decodeOut(false);   // CTRL reply: requesting side
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)frames.size());
   std::string s(frames[0].begin(), frames[0].end());
-  const char* keys[14] = {"tx_frames","tx_frags","tx_retries","tx_dropped",
+  const char* keys[16] = {"tx_frames","tx_frags","tx_retries","tx_dropped",
     "tx_too_big","tx_window_overflow","meta_conflict","rx_frags",
     "rx_delivered","rx_dups","rx_stale","rx_window_overflow",
-    "nak_sent","ack_sent"};
-  for (int i = 0; i < 14; ++i)
+    "rx_crc_fail","rx_frame_fail","nak_sent","ack_sent"};
+  for (int i = 0; i < 16; ++i)
     TEST_ASSERT_TRUE(s.find(keys[i]) != std::string::npos);
   TEST_ASSERT_TRUE(s.find("{\"stats\":{") == 0);
+  // The 20-key schema must fit the bridge's reply buffer for any
+  // counter values (worst case measured 489 B against line[512]).
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(512, (uint32_t)frames[0].size());
 }
 
 static void test_ctrl_stats_reply_has_14_keys() {
@@ -368,13 +371,15 @@ static void test_ctrl_get_node_id() {
 
 // ---- M4 Task 7: stats schema v2 + rate/freq/pmk caps + sender_id ----
 
-static void test_stats_v2_18_keys() {
+static void test_stats_v2_20_keys() {
   Pair p; p.init();
   feedCtrlStr(p, "{\"cmd\":\"stats\"}");
   p.run(0, 40);
   auto frames = p.decodeOut(p.a);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)frames.size());
   std::string s(frames[0].begin(), frames[0].end());
+  TEST_ASSERT_TRUE(s.find("\"rx_crc_fail\":0,\"rx_frame_fail\":0") !=
+                   std::string::npos);
   TEST_ASSERT_TRUE(s.find("\"o_dropped\":0,\"lbt_giveup\":0,"
                           "\"airtime_ms\":0,\"rssi\":null") !=
                    std::string::npos);
@@ -483,12 +488,12 @@ static void test_tx_power_clamped_to_caps() {
   TEST_ASSERT_EQUAL_UINT8(12, p.a.app.config().txPower);
 }
 
-// ---- M4 Task 8: bridge ARQ MTU via the ctor (FLRC 123) ----
+// ---- bridge ARQ MTU via the ctor (FLRC budget 121, P-38) ----
 
 static void test_bridge_mtu_ctor_123() {
   MockTransport ta, tb;  // global namespace (see mock_transport.h)
   ByteCap outA;
-  flr::BridgeApp app(ta, &outA, byteSink, 123);  // FLRC fragment budget
+  flr::BridgeApp app(ta, &outA, byteSink, 121);  // FLRC fragment budget
   app.begin(0);
   ta.wire(&tb);
   tb.wire(&ta);
@@ -516,8 +521,25 @@ static void test_bridge_mtu_ctor_123() {
       if (p.size() > maxLen) maxLen = p.size();
     }
   }
-  TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)frags);  // 512 B @ 123 -> 5
-  TEST_ASSERT_LESS_OR_EQUAL_UINT32(127, (uint32_t)maxLen);
+  // 514 B of wire frame (frame + trailer) at 121 -> 5 fragments; the
+  // largest is a full budget fragment: 4 + 121 + 2 = 127.
+  TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)frags);
+  TEST_ASSERT_EQUAL_UINT32(127, (uint32_t)maxLen);
+}
+
+// P-37. A full 512-byte frame crosses and reaches the sink at exactly
+// 512 bytes (the frame trailer is stripped at delivery; the HDLC
+// encoder refuses anything above 512).
+static void test_512_byte_frame_crosses() {
+  Pair p; p.init();
+  static uint8_t f[flr::L3_MAX];
+  for (size_t i = 0; i < flr::L3_MAX; ++i) f[i] = (uint8_t)(i * 3);
+  feedHdlc(p, f, flr::L3_MAX);
+  p.run(0, 100);
+  auto frames = p.decodeOut();
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)frames.size());
+  TEST_ASSERT_EQUAL_UINT32(512, (uint32_t)frames[0].size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, frames[0].data(), 512);
 }
 
 // ---- short serial writes: counted, never silent ----
@@ -548,6 +570,7 @@ int main() {
   RUN_TEST(test_binary_jsonlike_data_is_not_ctrl);
   RUN_TEST(test_oversize_data_rejected);
   RUN_TEST(test_output_chunking);
+  RUN_TEST(test_512_byte_frame_crosses);
   RUN_TEST(test_lossy_recovery_through_bridge);
   RUN_TEST(test_ctrl_get_channel);
   RUN_TEST(test_ctrl_set_channel_ok_and_bad_value);
@@ -560,7 +583,7 @@ int main() {
   RUN_TEST(test_ctrl_tx_power_effective_value);
   RUN_TEST(test_ctrl_val_form_validation);
   RUN_TEST(test_ctrl_get_node_id);
-  RUN_TEST(test_stats_v2_18_keys);
+  RUN_TEST(test_stats_v2_20_keys);
   RUN_TEST(test_rate_set_flrc_caps);
   RUN_TEST(test_rate_unsupported_espnow);
   RUN_TEST(test_freq_range);

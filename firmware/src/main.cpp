@@ -30,7 +30,7 @@ static size_t serialBytesSink(void* /*ctx*/, const uint8_t* d, size_t n) {
 
 #ifdef FLR_TRANSPORT_FLRC
 static flr::FlrcTransport transport;
-// FLRC fragment budget: 127 B radio frame - 4 B L2 header (§4).
+// FLRC fragment budget: 127 B radio frame - 6 B L2 PDU overhead (v2).
 static flr::BridgeApp s_bridge(transport, nullptr, serialBytesSink,
                                flr::kFlrcMtuPayload);
 #else

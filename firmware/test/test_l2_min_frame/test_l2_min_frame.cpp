@@ -1,7 +1,7 @@
-// Transports with a minimum frame length (FLRC: the SX1280 loses every
-// PDU shorter than 6 B). The L2 session pads its control PDUs and
-// reshapes fragmentation around it: protocol.md 5.2, 5.3, 6 (P-21..P-23,
-// P-29, P-30).
+// PDU size rules of protocol v2: every PDU carries a 2-byte CRC-16, so
+// the ACK and the empty NAK are exactly 6 bytes, the smallest DATA PDU
+// is 7, and no padding or budget-reshaping exists any more (P-38). The
+// transports' own refusal of frames below their minimum stays.
 #include <unity.h>
 #include <stdio.h>
 #include <string.h>
@@ -83,14 +83,18 @@ static size_t mkFrag(uint16_t seq, uint8_t idx, uint8_t cnt,
   return flr::l2Encode(h, d, n, wire, cap);
 }
 
-// Deliver one crafted 4-byte-payload DATA PDU to B straight from the
-// wire (A's session is not involved), then step twice: B answers inside
-// the first step and A's transport is pumped before B's within a step.
+// Deliver one crafted 4-byte-payload DATA PDU (frame + trailer, so the
+// receiver accepts it) to B straight from the wire, then step twice.
 static void feedB(MinFrameNode& n, uint16_t seq, uint8_t idx = 0,
                   uint8_t cnt = 1) {
   const uint8_t p[4] = {1, 2, 3, 4};
+  uint8_t wf[6];  // 4-byte frame + CRC-16 trailer
+  memcpy(wf, p, 4);
+  const uint16_t c = (uint16_t)flr::l2Crc16(p, 4);
+  wf[4] = (uint8_t)(c >> 8);
+  wf[5] = (uint8_t)c;
   uint8_t wire[16];
-  const size_t w = mkFrag(seq, idx, cnt, p, 4, wire, sizeof(w));
+  const size_t w = mkFrag(seq, idx, cnt, wf, 6, wire, sizeof(wire));
   TEST_ASSERT_TRUE(n.ta.send(wire, w));
   n.step(n.curT + 5);
   n.step(n.curT + 5);
@@ -117,208 +121,133 @@ static void assertLens(const std::vector<size_t>& got, const size_t* want,
     TEST_ASSERT_EQUAL_UINT32((uint32_t)want[i], (uint32_t)got[i]);
 }
 
-// 1. A frame gets through and the ACK coming back is the 6-byte padded
-//    form [b0, seq_hi, seq_lo, bitmap, 0, 0].
-static void test_min6_ack_is_6_bytes_zero_padded() {
+// 1 (P-38). With or without a transport minimum, the ACK is exactly
+//    6 bytes (header + CRC): no padded form exists any more.
+static void test_ack_is_6_bytes_on_any_minimum() {
   MinFrameNode n;
-  n.init(6, 123);
+  n.init(6, 121);
   uint8_t f[20]; fillFrame(f, 20);
   TEST_ASSERT_TRUE(n.sa.tx(f, 20, 0));
   n.run(0, 60);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), 20);
-  static const uint8_t ack6[6] = {0x50, 0x00, 0x01, 0x00, 0x00, 0x00};
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.saRx.size());
   TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)n.saRx[0].size());
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(ack6, n.saRx[0].data(), 6);
+  flr::L2Pdu h; const uint8_t* pl; size_t pn;
+  TEST_ASSERT_TRUE(flr::l2Decode(n.saRx[0].data(), n.saRx[0].size(),
+                                 &h, &pl, &pn));
+  TEST_ASSERT_EQUAL_UINT8(flr::L2_ACK, h.ftype);
+  TEST_ASSERT_EQUAL_UINT16(1, h.seq);
   TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txRetries);  // ACK landed
+
+  // The same without a minimum: still exactly 6 bytes (P-38: no
+  // 4-byte short form any more).
+  MinFrameNode z;
+  z.init(0, 121);
+  uint8_t g[20]; fillFrame(g, 20);
+  TEST_ASSERT_TRUE(z.sa.tx(g, 20, 0));
+  z.run(0, 60);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)z.delivered.size());
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)z.saRx.size());
+  TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)z.saRx[0].size());
 }
 
-// 2. The empty NAK (receiver is ahead, 5.4) goes out as 6 bytes with a
-//    zero tail; a NAK with entries is never padded (1 entry = 7 bytes).
-static void test_min6_nak_forms() {
+// 2 (P-38). The empty NAK is 6 bytes and a 1-entry NAK is 9, with or
+//    without a transport minimum (6 + 3k with the trailer).
+static void test_nak_forms_6_and_9_bytes() {
   MinFrameNode n;
-  n.init(6, 123);
+  n.init(6, 121);
   feedB(n, 1);    // baseline: window policing is post-baseline
   feedB(n, 50);   // far above rcv_cum+8: empty NAK
   TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxWindowOverflow);
   TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.saRx.size());
   TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)n.saRx[1].size());
-  static const uint8_t nak6[6] = {0x60, 0x00, 0x00, 0x00, 0x00, 0x00};
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(nak6, n.saRx[1].data(), 6);
-  // what A received decodes as an empty NAK and retransmits nothing
   flr::L2Pdu h; const uint8_t* pl; size_t pn;
   TEST_ASSERT_TRUE(flr::l2Decode(n.saRx[1].data(), n.saRx[1].size(),
                                  &h, &pl, &pn));
   TEST_ASSERT_EQUAL_UINT8(flr::L2_NAK, h.ftype);
   TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)pn);
   TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txRetries);
-  // gap NAK, one entry [seq 2, mask 0x01]: 7 bytes, no padding
+  // gap NAK, one entry [seq 2, mask 0x01]: 9 bytes with the trailer
   feedB(n, 2, 1, 2);
   TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.saRx.size());
-  TEST_ASSERT_EQUAL_UINT32(7, (uint32_t)n.saRx[2].size());
-  static const uint8_t nak7[7] = {0x60, 0, 0, 0, 0x00, 0x02, 0x01};
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(nak7, n.saRx[2].data(), 7);
+  TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)n.saRx[2].size());
+  TEST_ASSERT_TRUE(flr::l2Decode(n.saRx[2].data(), n.saRx[2].size(),
+                                 &h, &pl, &pn));
+  TEST_ASSERT_EQUAL_UINT16(2, (uint16_t)((pl[0] << 8) | pl[1]));
+  TEST_ASSERT_EQUAL_UINT8(0x01, pl[2]);
+
+  // Without a minimum the same sizes (P-38: no 4-byte forms).
+  MinFrameNode z;
+  z.init(0, 121);
+  feedB(z, 1);
+  feedB(z, 50);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)z.saRx.size());
+  TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)z.saRx[1].size());
+  feedB(z, 2, 1, 2);
+  TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)z.saRx[2].size());
 }
 
-// 3. No minimum (ESP-NOW): the ACK and the empty NAK stay exactly
-//    4 bytes.
-static void test_min0_ack_and_empty_nak_stay_4_bytes() {
+// 4 (P-38). Budget = MTU - 6 = 121 on FLRC: a 124-byte L3 frame is a
+//    126-byte wire frame, split 121 + 5 (PDUs 127 and 11 bytes).
+static void test_budget121_splits_121_plus_5() {
   MinFrameNode n;
-  n.init(0, 246);
-  uint8_t f[20]; fillFrame(f, 20);
-  TEST_ASSERT_TRUE(n.sa.tx(f, 20, 0));
-  n.run(0, 60);
-  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
-  static const uint8_t ack4[4] = {0x50, 0x00, 0x01, 0x00};
-  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.saRx.size());
-  TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.saRx[0].size());
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(ack4, n.saRx[0].data(), 4);
-  feedB(n, 50);
-  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.saRx.size());
-  static const uint8_t nak4[4] = {0x60, 0x00, 0x00, 0x00};
-  TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.saRx[1].size());
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(nak4, n.saRx[1].data(), 4);
-}
-
-// 4. No minimum: a 124-byte frame at the FLRC budget is still split
-//    123 + 1 (PDUs 127 and 5 bytes).
-static void test_min0_124_still_splits_123_plus_1() {
-  MinFrameNode n;
-  n.init(0, 123);
+  n.init(6, 121);
   uint8_t f[124]; fillFrame(f, 124);
   TEST_ASSERT_TRUE(n.sa.tx(f, 124, 0));
   n.run(0, 60);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), 124);
-  static const size_t want[2] = {123, 1};
+  static const size_t want[2] = {121, 5};
   assertLens(dataPayloadLens(n, 1), want, 2);
   TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.sbRx.size());
   TEST_ASSERT_EQUAL_UINT32(127, (uint32_t)n.sbRx[0].size());
-  TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)n.sbRx[1].size());
+  TEST_ASSERT_EQUAL_UINT32(11, (uint32_t)n.sbRx[1].size());
 }
 
-// 5. The L3 lengths whose tail would be a single byte (123k + 1) are
-//    delivered byte-exact, split with a 122-byte budget, and every PDU
-//    either side received is at least the 6-byte minimum.
-static void test_min6_one_byte_tail_frames_delivered() {
+// 6a reversed (P-38). The minimum-frame reject is gone: a 1-byte L3
+//    frame on a 6-byte minimum goes out as ONE 7-byte PDU and delivers.
+static void test_min6_one_byte_frame_delivered_as_7_byte_pdu() {
   MinFrameNode n;
-  n.init(6, 123);
-  static uint8_t f[flr::L3_MAX]; fillFrame(f, flr::L3_MAX);
-  static const size_t lens[4] = {124, 247, 370, 493};
-  static const size_t cnt[4] = {2, 3, 4, 5};
-  static const size_t split[4][5] = {
-      {122, 2}, {122, 122, 3}, {122, 122, 122, 4},
-      {122, 122, 122, 122, 5}};
-  uint32_t t = 0;
-  for (size_t k = 0; k < 4; ++k) {
-    TEST_ASSERT_TRUE(n.sa.tx(f, lens[k], t));
-    n.run(t, t + 60);
-    t += 60;
-    assertLens(dataPayloadLens(n, (uint16_t)(k + 1)), split[k], cnt[k]);
-    TEST_ASSERT_EQUAL_UINT32(k + 1, (uint32_t)n.delivered.size());
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)lens[k],
-                             (uint32_t)n.delivered[k].size());
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[k].data(), lens[k]);
-  }
-  for (const auto* rx : {&n.sbRx, &n.saRx})
-    for (const auto& p : *rx)
-      TEST_ASSERT_GREATER_OR_EQUAL_UINT32(6, (uint32_t)p.size());
-  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txRetries);  // nothing lost
-  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
-}
-
-// 5b. The reshaped layout survives loss: a dropped tail is retransmitted
-//     with the same budget and the unchanged receiver reassembles it.
-static void test_min6_reshaped_frame_recovers_from_lost_tail() {
-  MinFrameNode n;
-  n.init(6, 123);
-  n.ta.setDropEvery(2);  // 2nd send on air = the 2-byte tail fragment
-  uint8_t f[124]; fillFrame(f, 124);
-  TEST_ASSERT_TRUE(n.sa.tx(f, 124, 0));
-  n.run(0, 200);
-  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), 124);
-  static const size_t want[2] = {122, 2};  // tail re-sent, same layout
-  assertLens(dataPayloadLens(n, 1), want, 2);
-  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txRetries);
-  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
-  TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
-}
-
-// 6a. A 1-byte L3 frame is one PDU of 5 bytes: refused up front.
-static void test_min6_one_byte_frame_refused() {
-  MinFrameNode n;
-  n.init(6, 123);
-  const uint8_t one[1] = {0xA5};
-  TEST_ASSERT_FALSE(n.sa.tx(one, 1, 0));
-  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txTooBig);
-  // boundary: 2 B is the smallest frame whose PDU reaches the minimum
-  const uint8_t two[2] = {0xA5, 0x5A};
-  TEST_ASSERT_TRUE(n.sa.tx(two, 2, 0));
-  n.run(0, 60);
-  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txFrames);
-  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.sbRx.size());  // only the 2 B frame
-  TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)n.sbRx[0].size());
-  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
-  TEST_ASSERT_EQUAL_UINT8_ARRAY(two, n.delivered[0].data(), 2);
-}
-
-// 6b. Without a minimum the same 1-byte frame is delivered.
-static void test_min0_one_byte_frame_delivered() {
-  MinFrameNode n;
-  n.init(0, 123);
+  n.init(6, 121);
   const uint8_t one[1] = {0xA5};
   TEST_ASSERT_TRUE(n.sa.tx(one, 1, 0));
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txTooBig);  // no reject any more
   n.run(0, 60);
-  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txTooBig);
+  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txFrames);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.sbRx.size());  // one PDU
+  // payload = the 1-byte frame + its 2-byte trailer inside a 4 + 3 + 2 PDU
+  TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)n.sbRx[0].size());
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   TEST_ASSERT_EQUAL_UINT8_ARRAY(one, n.delivered[0].data(), 1);
+  // ... and without a minimum the same PDU (nothing grows).
+  MinFrameNode z;
+  z.init(0, 121);
+  TEST_ASSERT_TRUE(z.sa.tx(one, 1, 0));
+  z.run(0, 60);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)z.sbRx.size());
+  TEST_ASSERT_EQUAL_UINT32(9, (uint32_t)z.sbRx[0].size());
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)z.delivered.size());
 }
 
-// 7. l2Decode: the 6-byte ACK decodes to the header of its 4-byte form;
-//    any other trailing bytes are malformed.
-static void test_decode_padded_ack_strict() {
-  uint8_t buf[8] = {0};
-  TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)flr::L2_PADDED_LEN);
-  TEST_ASSERT_EQUAL_UINT32(4,
-      (uint32_t)flr::l2EncodeAck(0x1234, 0x5A, buf, 4));
-  flr::L2Pdu h4{}; flr::L2Pdu h6{};
-  const uint8_t *pl, *pl6; size_t pn, pn6;
-  TEST_ASSERT_TRUE(flr::l2Decode(buf, 4, &h4, &pl, &pn));
-  TEST_ASSERT_TRUE(flr::l2Decode(buf, flr::L2_PADDED_LEN, &h6, &pl6, &pn6));
-  TEST_ASSERT_EQUAL_UINT8(flr::L2_ACK, h6.ftype);
-  TEST_ASSERT_EQUAL_UINT16(h4.seq, h6.seq);
-  TEST_ASSERT_EQUAL_UINT8(h4.fragIdx, h6.fragIdx);
-  TEST_ASSERT_EQUAL_UINT8(h4.fragCnt, h6.fragCnt);
-  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)pn6);  // padding is no payload
-  buf[4] = 1;
-  TEST_ASSERT_FALSE(flr::l2Decode(buf, 6, &h6, &pl6, &pn6));
-  buf[4] = 0; buf[5] = 0x80;
-  TEST_ASSERT_FALSE(flr::l2Decode(buf, 6, &h6, &pl6, &pn6));
-  buf[5] = 0;
-  TEST_ASSERT_FALSE(flr::l2Decode(buf, 5, &h6, &pl6, &pn6));  // only 4 or 6
-  TEST_ASSERT_FALSE(flr::l2Decode(buf, 7, &h6, &pl6, &pn6));
-}
-
-// 7b. Same for the empty NAK; a NAK with entries keeps its 7 bytes.
-static void test_decode_padded_empty_nak_strict() {
-  uint8_t buf[8] = {0};
-  TEST_ASSERT_EQUAL_UINT32(4,
-      (uint32_t)flr::l2EncodeNak(nullptr, nullptr, 0, buf, sizeof(buf)));
-  flr::L2Pdu h{}; const uint8_t* pl; size_t pn;
-  TEST_ASSERT_TRUE(flr::l2Decode(buf, 4, &h, &pl, &pn));
-  TEST_ASSERT_TRUE(flr::l2Decode(buf, flr::L2_PADDED_LEN, &h, &pl, &pn));
-  TEST_ASSERT_EQUAL_UINT8(flr::L2_NAK, h.ftype);
-  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)pn);
-  buf[4] = 0x21;
-  TEST_ASSERT_FALSE(flr::l2Decode(buf, 6, &h, &pl, &pn));
-  const uint16_t seqs[1] = {7};
-  const uint8_t masks[1] = {0x02};
-  TEST_ASSERT_EQUAL_UINT32(7,
-      (uint32_t)flr::l2EncodeNak(seqs, masks, 1, buf, sizeof(buf)));
-  TEST_ASSERT_TRUE(flr::l2Decode(buf, 7, &h, &pl, &pn));
-  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)pn);
+// N (P-38). A one-byte tail is an ordinary fragment: L3 120 is a
+//    122-byte wire frame split 121 + 1; the small PDU is 7 bytes and
+//    delivers; nothing is refused.
+static void test_one_byte_tail_delivered() {
+  MinFrameNode n;
+  n.init(6, 121);
+  uint8_t f[120]; fillFrame(f, 120);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 120, 0));
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txTooBig);
+  n.run(0, 60);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), 120);
+  static const size_t want[2] = {121, 1};  // the tail is 1 payload byte
+  assertLens(dataPayloadLens(n, 1), want, 2);
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n.sbRx.size());
+  TEST_ASSERT_EQUAL_UINT32(127, (uint32_t)n.sbRx[0].size());
+  TEST_ASSERT_EQUAL_UINT32(7, (uint32_t)n.sbRx[1].size());  // 4 + 1 + 2
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txRetries);  // nothing lost
 }
 
 // 512 B of pseudo-random bytes. Every frame is a prefix of it, so a
@@ -337,13 +266,12 @@ static const uint8_t* noise() {
   return buf;
 }
 
-// 8. P-29 (P-22 for the four reshaped lengths). Every L3 length from 2
-//    to 512 B at the FLRC budget with the 6-byte minimum, under air
-//    loss both ways: each length is delivered once, byte-exact, with no
-//    PDU outside 6..127 B and no meta conflict.
+// 8 (P-38). Every L3 length from 2 to 512 B at the 121-byte budget with
+//    the 6-byte minimum, under air loss both ways: each length is
+//    delivered once, byte-exact, with no PDU outside 6..127 B.
 static void test_min6_every_length_under_loss() {
   MinFrameNode n;
-  n.init(6, 123);
+  n.init(6, 121);
   n.ta.setDropEvery(3);  // every 3rd of A's sends (fragments and retries)
   n.tb.setDropEvery(5);  // every 5th of B's sends (ACKs and NAKs)
   const uint8_t* f = noise();
@@ -392,57 +320,60 @@ static void feedSb(MinFrameNode& n, uint16_t seq, uint8_t idx, uint8_t cnt,
   n.curT += 5;
 }
 
-// 9. P-30. Placement rule (core/fragmenter.cpp): the reassembler sizes a slot
-//    from its full fragments and puts the last one at (cnt-1) * size; a
-//    last fragment arriving before any full one is not stored. Frames of
-//    122-byte and 123-byte fragments, two of them in the receiver at a
-//    time with their fragments interleaved and the last one first (which
-//    the NAK then brings back), reassemble byte-exact with no meta
-//    conflict.
-static void test_min6_mixed_budgets_last_fragment_first() {
+// 9 (P-38). Placement rule (core/fragmenter.cpp), budget 121 with no
+//    reshaping: fragments of 121-byte-budget frames, two in the
+//    receiver at a time, interleaved with the last one first (which the
+//    NAK then brings back), reassemble byte-exact with no meta
+//    conflict. The fed fragments carry the frame trailer, so each
+//    completion passes the frame check.
+static void test_min6_last_fragment_first_budget121() {
   MinFrameNode n;
-  n.init(6, 123);
+  n.init(6, 121);
   const uint8_t* f = noise();
-  struct Shape { size_t len, budget; };
-  // Seq order. 122-byte budgets (L mod 123 == 1, section 6) alternate
-  // with 123-byte ones, two frames per pair.
-  static const Shape shapes[8] = {
-      {124, 122}, {245, 123},  // 122 + 2 | 123 + 122
-      {125, 123}, {247, 122},  // 123 + 2 | 122 + 122 + 3
-      {300, 123}, {370, 122},  // 123 + 123 + 54 | 122 * 3 + 4
-      {493, 122}, {492, 123},  // 122 * 4 + 5 | 123 * 4 (a full-size last one)
-  };
+  // 121*k+1 (one-byte tails: the smallest DATA PDU is 7 bytes)
+  // alternates with plain multi-fragment lengths.
+  static const size_t shapes[8] = {122, 245, 125, 247, 300, 370, 493, 492};
+  static const size_t kBudget = 121;
+  // Build each frame WITH its trailer first, then feed its fragments.
+  static uint8_t wire8[8][flr::L3_MAX + 2];
+  static size_t wireLen[8];
+  static uint8_t cnts[8];
+  for (size_t k = 0; k < 8; ++k) {
+    memcpy(wire8[k], f, shapes[k]);
+    const uint16_t c = (uint16_t)flr::l2Crc16(f, shapes[k]);
+    wire8[k][shapes[k]] = (uint8_t)(c >> 8);
+    wire8[k][shapes[k] + 1] = (uint8_t)c;
+    wireLen[k] = shapes[k] + 2;
+    cnts[k] = (uint8_t)((wireLen[k] + kBudget - 1) / kBudget);
+  }
   for (size_t p = 0; p < 4; ++p) {
-    const Shape& a = shapes[2 * p];
-    const Shape& b = shapes[2 * p + 1];
-    const uint8_t cntA = (uint8_t)((a.len + a.budget - 1) / a.budget);
-    const uint8_t cntB = (uint8_t)((b.len + b.budget - 1) / b.budget);
+    const size_t a = 2 * p, b = 2 * p + 1;
     const uint16_t seqA = (uint16_t)(2 * p + 1), seqB = (uint16_t)(2 * p + 2);
-    const uint8_t lastA = (uint8_t)(cntA - 1), lastB = (uint8_t)(cntB - 1);
+    const uint8_t lastA = (uint8_t)(cnts[a] - 1), lastB = (uint8_t)(cnts[b] - 1);
     // The last fragment of each frame arrives before any full one.
-    feedSb(n, seqA, lastA, cntA, f + lastA * a.budget,
-           a.len - lastA * a.budget);
-    feedSb(n, seqB, lastB, cntB, f + lastB * b.budget,
-           b.len - lastB * b.budget);
+    feedSb(n, seqA, lastA, cnts[a], wire8[a] + lastA * kBudget,
+           wireLen[a] - lastA * kBudget);
+    feedSb(n, seqB, lastB, cnts[b], wire8[b] + lastB * kBudget,
+           wireLen[b] - lastB * kBudget);
     // The full ones, interleaved.
     for (uint8_t i = 0; i < lastA || i < lastB; ++i) {
-      if (i < lastA) feedSb(n, seqA, i, cntA, f + i * a.budget, a.budget);
-      if (i < lastB) feedSb(n, seqB, i, cntB, f + i * b.budget, b.budget);
+      if (i < lastA) feedSb(n, seqA, i, cnts[a], wire8[a] + i * kBudget, kBudget);
+      if (i < lastB) feedSb(n, seqB, i, cnts[b], wire8[b] + i * kBudget, kBudget);
     }
     TEST_ASSERT_EQUAL_UINT32(2 * (uint32_t)p, (uint32_t)n.delivered.size());
     // What the NAK brings back: now it has a size to sit behind.
-    feedSb(n, seqA, lastA, cntA, f + lastA * a.budget,
-           a.len - lastA * a.budget);
-    feedSb(n, seqB, lastB, cntB, f + lastB * b.budget,
-           b.len - lastB * b.budget);
+    feedSb(n, seqA, lastA, cnts[a], wire8[a] + lastA * kBudget,
+           wireLen[a] - lastA * kBudget);
+    feedSb(n, seqB, lastB, cnts[b], wire8[b] + lastB * kBudget,
+           wireLen[b] - lastB * kBudget);
     TEST_ASSERT_EQUAL_UINT32(2 * ((uint32_t)p + 1),
                              (uint32_t)n.delivered.size());
   }
   for (size_t k = 0; k < 8 && k < n.delivered.size(); ++k) {
-    TEST_ASSERT_EQUAL_UINT32((uint32_t)shapes[k].len,
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)shapes[k],
                              (uint32_t)n.delivered[k].size());
     TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[k].data(),
-                                  (uint32_t)shapes[k].len);
+                                  (uint32_t)shapes[k]);
   }
   TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
   TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().rxDups);
@@ -451,17 +382,12 @@ static void test_min6_mixed_budgets_last_fragment_first() {
 
 int main() {
   UNITY_BEGIN();
-  RUN_TEST(test_min6_ack_is_6_bytes_zero_padded);
-  RUN_TEST(test_min6_nak_forms);
-  RUN_TEST(test_min0_ack_and_empty_nak_stay_4_bytes);
-  RUN_TEST(test_min0_124_still_splits_123_plus_1);
-  RUN_TEST(test_min6_one_byte_tail_frames_delivered);
-  RUN_TEST(test_min6_reshaped_frame_recovers_from_lost_tail);
-  RUN_TEST(test_min6_one_byte_frame_refused);
-  RUN_TEST(test_min0_one_byte_frame_delivered);
-  RUN_TEST(test_decode_padded_ack_strict);
-  RUN_TEST(test_decode_padded_empty_nak_strict);
+  RUN_TEST(test_ack_is_6_bytes_on_any_minimum);
+  RUN_TEST(test_nak_forms_6_and_9_bytes);
+  RUN_TEST(test_budget121_splits_121_plus_5);
+  RUN_TEST(test_min6_one_byte_frame_delivered_as_7_byte_pdu);
+  RUN_TEST(test_one_byte_tail_delivered);
   RUN_TEST(test_min6_every_length_under_loss);
-  RUN_TEST(test_min6_mixed_budgets_last_fragment_first);
+  RUN_TEST(test_min6_last_fragment_first_budget121);
   return UNITY_END();
 }

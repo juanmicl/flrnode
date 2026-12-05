@@ -6,11 +6,19 @@
 
 namespace flr {
 
+// ESP-NOW MTU (protocol.md section 4). The largest per-fragment payload
+// budget in the tree is this minus the 6-byte PDU overhead.
+constexpr size_t L2_ESPNOW_MTU = 250;
+// Largest per-fragment payload budget in the tree (ESP-NOW). FLRC's is
+// kFlrcMtuPayload (core/flrc_policy.h). Protocol v2: budget = MTU - 6.
+constexpr size_t kMtuMaxPayload = L2_ESPNOW_MTU - L2_PDU_OVERHEAD;
+
 struct ArqStats {
   uint32_t txFrames = 0, txFrags = 0, txRetries = 0, txDropped = 0,
            txTooBig = 0, txWindowOverflow = 0, metaConflict = 0;
   uint32_t rxFrags = 0, rxDelivered = 0, rxDups = 0, rxStale = 0,
-           rxWindowOverflow = 0, nakSent = 0, ackSent = 0;
+           rxWindowOverflow = 0, rxCrcFail = 0, rxFrameFail = 0,
+           nakSent = 0, ackSent = 0;
 };
 
 // Single-peer section 5 session: sender window + receiver reassembly.
@@ -32,13 +40,16 @@ class ArqSession {
   // least 1; peerTurnaroundMs), so set them on the transport first.
   void begin(Transport* t, uint32_t nowMs);
   void begin(Transport* t, uint32_t nowMs, uint16_t seedSeq);
-  // Set the per-fragment payload budget. Default 246 = the ESP-NOW frame
-  // (250 B) minus the 4 B L2 header; FLRC builds pass 123 (127 - 4).
-  // Call BEFORE begin(). Context: setup. Blocking: never. Failure: none —
-  // values outside [4, kMtuMaxPayload] snap to the nearest bound.
+  // Set the per-fragment payload budget = transport MTU minus the
+  // 6-byte PDU overhead of protocol v2 (ESP-NOW 244, FLRC 121; derive
+  // from the transport's MTU, never a literal). Call BEFORE begin().
+  // Context: setup. Blocking: never. Failure: none — values outside
+  // [4, kMtuMaxPayload] snap to the nearest bound.
   void setMtuPayload(size_t m);
-  // Queue one L3 frame (<= 512 B). Oversize, or a single fragment below
-  // the transport's minimum frame: false + txTooBig++.
+  // Queue one L3 frame (<= 512 B). Oversize, or null/empty: false +
+  // txTooBig++. The frame gets its CRC-16 trailer appended (in place,
+  // in the window slot or backlog slot) and the WIRE frame is what is
+  // fragmented and buffered.
   // Window full: parks in the 4-frame backlog (drained in tick).
   // Backlog full: false + txWindowOverflow++ (never silent).
   // The frame starts here only while the pacing limits allow; otherwise
@@ -48,13 +59,15 @@ class ArqSession {
   // One raw PDU from the transport pump: DATA -> reassembler (+ ACK/NAK
   // emission per section 5.2 triggers; a RETRY-marked stale or overflow
   // fragment is re-ACKed and, from W behind the cum on, wipes the
-  // receive slots — section 5.4 resync), ACK -> retire window frames,
-  // or — before the first accepted ACK — resync a rebooted sender
-  // (foreign-ACK test, re-key in place), NAK -> retransmit of listed
-  // fragments: at once, or once the peer's turnaround has elapsed when
-  // it has not (tick sends it, counted as the same retry). After an
-  // ACK or NAK new frames wait out that turnaround. L2_CTRL drops.
-  // Context: pump. Blocking: bounded by one frame.
+  // receive slots — section 5.4 resync; a PDU failing its CRC counts
+  // rx_crc_fail and is dropped; a completing frame failing its trailer
+  // counts rx_frame_fail and is an ordinary loss), ACK -> retire window
+  // frames, or — before the first accepted ACK — resync a rebooted
+  // sender (foreign-ACK test, re-key in place), NAK -> retransmit of
+  // listed fragments: at once, or once the peer's turnaround has
+  // elapsed when it has not (tick sends it, counted as the same retry).
+  // After an ACK or NAK new frames wait out that turnaround. L2_CTRL
+  // drops. Context: pump. Blocking: bounded by one frame.
   void onPdu(const uint8_t* raw, size_t len, uint32_t nowMs);
   // Starts pending frames (pacing, oldest first), then the timer ladder
   // (60 ms << retries, cap 500 ms, max 5 -> DROPPED) over STARTED frames
@@ -76,13 +89,10 @@ class ArqSession {
   static constexpr uint32_t kRetryBaseMs = 60;
   static constexpr uint32_t kRetryCapMs = 500;
   static constexpr uint8_t kMaxRetries = 5;
-  // Wire-buffer bound for one fragment PDU (ESP-NOW budget, the largest
-  // transport frame); the LIVE budget is mtuPayload_ below.
-  static constexpr size_t kMtuMaxPayload = 246;
 
   struct TxFrame {
     uint16_t seq = 0;        // 0 = free
-    uint16_t len = 0;
+    uint16_t len = 0;        // wire length: frame + CRC-16 trailer
     uint8_t cnt = 0;
     uint32_t allocOrder = 0; // oldest-unacked tiebreak
     uint16_t covered = 0;    // fragments accounted by last ACK/NAK
@@ -91,7 +101,7 @@ class ArqSession {
     bool started = false;    // fragments handed to the transport
     uint8_t retries[15] = {0};
     uint32_t lastSendMs[15] = {0};
-    uint8_t frame[L3_MAX];
+    uint8_t frame[L3_WIRE_MAX];  // wire frame: L3 bytes + trailer
   };
 
   TxFrame* freeFrame_();
@@ -109,11 +119,12 @@ class ArqSession {
   // is unknown; nothing has been accepted). Modular: handles SEQ wrap.
   // Context: loop/pump. Blocking: never. Failure: none.
   bool beyondPeerWindow_(uint16_t seq) const;
-  // Per-fragment payload budget for an L3 frame of len bytes: one byte
-  // below mtuPayload_ when the last fragment would otherwise be a single
-  // byte on a transport with a minimum frame (section 6).
-  // Context: loop/pump. Blocking: never. Failure: none.
-  size_t fragBudget_(size_t len) const;
+  // Frame-trailer check registered as the reassembler's completion
+  // verifier (P-36): the last two bytes must be the CRC-16 of
+  // everything before them (n >= 3). Context: pump, at completion.
+  // Blocking: O(n) bitwise. Failure: false = ordinary loss (the slot
+  // restarts empty).
+  static bool verifyFrame_(void* ctx, const uint8_t* d, size_t n);
   // True once the peer's turnaround after its last ACK or NAK to us has
   // elapsed (wrap-safe). Context: loop/pump. Blocking: never. Failure:
   // none.
@@ -130,8 +141,11 @@ class ArqSession {
   // Context: loop/pump. Blocking: bounded by the window's sends.
   // Failure: none; what cannot start stays pending.
   void startPending_(uint32_t nowMs);
-  bool enqueueWindow_(const uint8_t* frame, size_t len, uint32_t nowMs,
-                      TxFrame* f);
+  // Queue a wire frame ALREADY in f->frame (with its trailer): assigns
+  // the SEQ, counts the fragments, and leaves the frame pending.
+  // Context: loop/pump. Blocking: never. Failure: false only if the
+  // fragment count would exceed 15 (cannot happen for <= 514 bytes).
+  bool enqueueWindow_(size_t wireLen, uint32_t nowMs, TxFrame* f);
   void sendFragment_(TxFrame& f, uint8_t idx, bool retry, uint32_t nowMs);
   bool retransmit_(TxFrame& f, uint8_t idx, uint32_t nowMs);
   // One NAK-listed fragment: retransmitted at once, or deferred to tick
@@ -160,14 +174,14 @@ class ArqSession {
   static void reasmDeliver_(void* ctx, const uint8_t* d, size_t n);
 
   Transport* t_ = nullptr;
-  size_t mtuPayload_ = 246;  // per-fragment budget (setMtuPayload)
+  size_t mtuPayload_ = L2_ESPNOW_MTU - L2_PDU_OVERHEAD;  // budget
   // Sender pacing limits, read from the transport in begin().
   uint8_t maxInFlight_ = 8;        // started frames allowed at once
   uint32_t peerTurnaroundMs_ = 0;  // peer is deaf this long after it
                                    // transmitted an ACK or NAK to us
   uint32_t notBeforeMs_ = 0;       // no new transmission before (wrap-safe)
   TxFrame win_[kWindow];
-  uint8_t backlog_[kBacklog][L3_MAX];
+  uint8_t backlog_[kBacklog][L3_WIRE_MAX];
   uint16_t backlogLen_[kBacklog] = {0};
   size_t backlogHead_ = 0, backlogCount_ = 0;
   uint16_t nextSeq_ = 0;

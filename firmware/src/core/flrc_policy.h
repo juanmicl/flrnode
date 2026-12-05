@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/l2_pdu.h"
+
 namespace flr {
 
 // FLRC radio policy constants (M4 spec decisions 3-7). docs/compliance.md
@@ -14,7 +16,8 @@ constexpr uint8_t kFlrcMtu = 127;          // FLRC payload cap. RadioLib only
                                            // rejects >255; the 7-bit FLRC
                                            // length header wraps silently —
                                            // WE enforce 127.
-constexpr size_t kFlrcMtuPayload = 123;    // 127 - 4 B L2 header (§4)
+constexpr size_t kFlrcMtuPayload = kFlrcMtu - L2_PDU_OVERHEAD;  // 121:
+                                           // 127 - 6 B PDU overhead (§4, v2)
 // Measured 2026-11-24: the chip never stores an FLRC payload shorter than this.
 constexpr uint8_t kFlrcMinFrame = 6;
 constexpr uint8_t kFlrcMaxPower = 12;      // dBm conducted; RadioLib API is

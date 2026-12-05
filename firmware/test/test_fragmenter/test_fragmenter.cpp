@@ -67,7 +67,8 @@ static void test_invalid_inputs() {
   uint8_t f[4] = {1, 2, 3, 4};
   TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(nullptr, 4, sinkFn, nullptr, 246));
   TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(f, 0, sinkFn, nullptr, 246));
-  TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(f, 513, sinkFn, nullptr, 246));
+  // The bound is the WIRE frame (L3 + trailer): 515 is over, 514 is in.
+  TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(f, 515, sinkFn, nullptr, 246));
   TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(f, 4, nullptr, nullptr, 246));
   TEST_ASSERT_EQUAL_UINT8(0, flr::fragSplit(f, 4, sinkFn, nullptr, 0));
 }
@@ -263,6 +264,111 @@ static void test_accepted_dup_outcome() {
   TEST_ASSERT_EQUAL_UINT8(before.nakMasks[0], after.nakMasks[0]);
 }
 
+// ---- Frame verification at completion (P-36) ----
+
+#include <string.h>
+
+// A stand-in for the trailer check the ARQ session registers: the frame
+// is accepted only when it ends AA 55.
+static bool verifyTail(void*, const uint8_t* d, size_t n) {
+  return n >= 3 && d[n - 2] == 0xAA && d[n - 1] == 0x55;
+}
+
+// P-36. A completed frame that fails verification is NOT delivered and
+// shows in no bitmap; the slot is an ordinary partial slot asking for
+// EVERY fragment again (its bits were cleared); re-feeding all
+// fragments delivers exactly once.
+static void test_verify_false_clears_slot() {
+  flr::Reassembler r; Delivered d;
+  r.begin(deliverFn, &d);
+  r.onVerify(verifyTail, nullptr);
+  uint8_t bad[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x02};
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(1, 0, 3, bad, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(1, 1, 3, bad + 4, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::CRC_FAIL,
+      r.onFragment(1, 2, 3, bad + 8, 2, 0));   // completes, trailer bad
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)d.frames.size());
+  TEST_ASSERT_EQUAL_UINT16(0, r.rcvCum());
+  flr::RxReport rep = r.report();
+  TEST_ASSERT_EQUAL_UINT8(0, rep.ackBitmap);           // in no bitmap
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)rep.nakCount); // ordinary partial
+  TEST_ASSERT_EQUAL_UINT16(1, rep.nakSeqs[0]);
+  TEST_ASSERT_EQUAL_UINT8(0x07, rep.nakMasks[0]);      // every fragment again
+  // Re-fed with a good tail: delivered exactly once.
+  uint8_t good[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0xAA, 0x55};
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(1, 0, 3, good, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(1, 1, 3, good + 4, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(1, 2, 3, good + 8, 2, 0));
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)d.frames.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(good, d.frames[0].data(), 10);
+}
+
+// P-36. A frame that fails verification while a lower one is still
+// missing is never reported complete: the ACK bitmap stays 0 and the
+// failed slot only ever NAKs.
+static void test_verify_false_out_of_order_not_reported() {
+  flr::Reassembler r; Delivered d;
+  r.begin(deliverFn, &d);
+  r.onVerify(verifyTail, nullptr);
+  uint8_t f[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x02};
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(2, 0, 3, f, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(2, 1, 3, f + 4, 4, 0));
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::CRC_FAIL,
+      r.onFragment(2, 2, 3, f + 8, 2, 0));  // seq 2 completes early: bad
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)d.frames.size());
+  const flr::RxReport rep = r.report();
+  TEST_ASSERT_EQUAL_UINT8(0, rep.ackBitmap);  // nothing is "complete"
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)rep.nakCount);
+  TEST_ASSERT_EQUAL_UINT16(2, rep.nakSeqs[0]);
+  TEST_ASSERT_EQUAL_UINT8(0x07, rep.nakMasks[0]);
+}
+
+// P-36. A failed completion does not set the receiver's baseline: rcvCum
+// stays 0 and the next good frame baselines wherever it lands.
+static void test_verify_false_pre_baseline() {
+  flr::Reassembler r; Delivered d;
+  r.begin(deliverFn, &d);
+  r.onVerify(verifyTail, nullptr);
+  uint8_t bad[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x02};
+  r.onFragment(7, 0, 3, bad, 4, 0);
+  r.onFragment(7, 1, 3, bad + 4, 4, 0);
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::CRC_FAIL,
+      r.onFragment(7, 2, 3, bad + 8, 2, 0));
+  TEST_ASSERT_EQUAL_UINT16(0, r.rcvCum());  // no baseline
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)d.frames.size());
+  // A good single-fragment frame baselines at its own seq.
+  uint8_t good[8] = {9, 8, 7, 6, 5, 4, 0xAA, 0x55};
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::ACCEPTED,
+      r.onFragment(5, 0, 1, good, 8, 0));
+  TEST_ASSERT_EQUAL_UINT16(5, r.rcvCum());
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)d.frames.size());
+}
+
+// P-36. A rejected frame's slot is an ordinary partial slot: it ages out
+// after T_slot_gc and is never delivered.
+static void test_rejected_slot_ages_out() {
+  flr::Reassembler r; Delivered d;
+  r.begin(deliverFn, &d);
+  r.onVerify(verifyTail, nullptr);
+  uint8_t bad[10] = {1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x02};
+  r.onFragment(1, 0, 3, bad, 4, 0);
+  r.onFragment(1, 1, 3, bad + 4, 4, 0);
+  TEST_ASSERT_EQUAL_INT((int)flr::FragRx::CRC_FAIL,
+      r.onFragment(1, 2, 3, bad + 8, 2, 0));
+  r.tick(5001);  // past T_slot_gc: the aged partial is discarded
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)d.frames.size());
+  TEST_ASSERT_EQUAL_UINT16(0, r.rcvCum());
+  const flr::RxReport rep = r.report();
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)rep.nakCount);  // slot gone
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_single_fragment);
@@ -281,5 +387,9 @@ int main() {
   RUN_TEST(test_slot_gc_after_five_seconds);
   RUN_TEST(test_gc_advance_skips_absent_head);
   RUN_TEST(test_accepted_dup_outcome);
+  RUN_TEST(test_verify_false_clears_slot);
+  RUN_TEST(test_verify_false_out_of_order_not_reported);
+  RUN_TEST(test_verify_false_pre_baseline);
+  RUN_TEST(test_rejected_slot_ages_out);
   return UNITY_END();
 }

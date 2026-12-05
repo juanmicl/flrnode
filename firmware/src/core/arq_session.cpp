@@ -6,7 +6,15 @@ namespace flr {
 void ArqSession::reasmDeliver_(void* ctx, const uint8_t* d, size_t n) {
   auto* self = static_cast<ArqSession*>(ctx);
   ++self->stats_.rxDelivered;
-  if (self->dcb_) self->dcb_(self->dctx_, d, n);
+  if (self->dcb_) self->dcb_(self->dctx_, d, n - 2);  // strip the trailer:
+}                                     // the host gets exactly the L3 frame
+
+// Frame-trailer check (P-36): the last two bytes must be the CRC-16 of
+// everything before them.
+bool ArqSession::verifyFrame_(void*, const uint8_t* d, size_t n) {
+  if (n < 3) return false;
+  const uint16_t want = (uint16_t)(((uint16_t)d[n - 2] << 8) | d[n - 1]);
+  return want == (uint16_t)l2Crc16(d, n - 2);
 }
 
 void ArqSession::begin(Transport* t, uint32_t nowMs, uint16_t seedSeq) {
@@ -25,6 +33,7 @@ void ArqSession::begin(Transport* t, uint32_t nowMs, uint16_t seedSeq) {
   stats_ = ArqStats{};
   for (auto& f : win_) f.seq = 0;
   reasm_.begin(&ArqSession::reasmDeliver_, this);
+  reasm_.onVerify(&ArqSession::verifyFrame_, this);
 }
 void ArqSession::begin(Transport* t, uint32_t nowMs) { begin(t, nowMs, 0); }
 
@@ -69,16 +78,6 @@ void ArqSession::setMtuPayload(size_t m) {
   mtuPayload_ = m;
 }
 
-size_t ArqSession::fragBudget_(size_t len) const {
-  // Section 6: a 1-byte last fragment is a 5-byte PDU, lost on air on a
-  // transport with a minimum frame length (FLRC) — carry one byte less
-  // in every non-last fragment of that frame instead.
-  // shortcut: a payload budget under 24 B can leave a 1-byte tail again,
-  // no tier uses one (FLRC 123, ESP-NOW 246).
-  return (t_->minFrameLen() > 4 && len % mtuPayload_ == 1) ? mtuPayload_ - 1
-                                                           : mtuPayload_;
-}
-
 void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
                                uint32_t nowMs) {
   L2Pdu h{};
@@ -87,11 +86,21 @@ void ArqSession::sendFragment_(TxFrame& f, uint8_t idx, bool retry,
   h.seq = f.seq;
   h.fragIdx = idx;
   h.fragCnt = f.cnt;
-  uint8_t wire[4 + kMtuMaxPayload];
-  const size_t m = fragBudget_(f.len);
+  uint8_t wire[L2_PDU_OVERHEAD + kMtuMaxPayload];
+  const size_t m = mtuPayload_;
   const size_t off = (size_t)idx * m;
   const size_t n = (off + m > f.len) ? (f.len - off) : m;
   const size_t wlen = l2Encode(h, f.frame + off, n, wire, sizeof(wire));
+#if defined(FLR_FAULT_PDU_CRC_EVERY) && defined(ARDUINO)
+  // FLR_FAULT_PDU_CRC_EVERY=n: every n-th DATA PDU leaves with its
+  // first payload byte flipped — the bench expects the peer to count
+  // rx_crc_fail and recover it through the ARQ (P-34 path).
+  static uint32_t pduCount = 0;
+  if ((FLR_FAULT_PDU_CRC_EVERY) > 0 &&
+      ++pduCount % (FLR_FAULT_PDU_CRC_EVERY) == 0 &&
+      wlen > L2_PDU_OVERHEAD)
+    wire[4] ^= 0xFF;
+#endif
   if (wlen) t_->send(wire, wlen);
   f.lastSendMs[idx] = nowMs;
 }
@@ -202,14 +211,13 @@ void ArqSession::rekeyWindow_() {
   }
 }
 
-bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
-                                uint32_t nowMs, TxFrame* f) {
-  memcpy(f->frame, frame, len);
-  f->len = (uint16_t)len;
+// Queue a wire frame already staged in f->frame (with its trailer).
+bool ArqSession::enqueueWindow_(size_t wireLen, uint32_t nowMs, TxFrame* f) {
+  f->len = (uint16_t)wireLen;
   f->seq = allocSeq_();
-  f->cnt = fragSplit(f->frame, len,
+  f->cnt = fragSplit(f->frame, wireLen,
                      [](void*, uint8_t, uint8_t, const uint8_t*, size_t) {},
-                     nullptr, fragBudget_(len));
+                     nullptr, mtuPayload_);
   f->covered = 0;
   f->nakPending = 0;
   f->started = false;
@@ -219,7 +227,7 @@ bool ArqSession::enqueueWindow_(const uint8_t* frame, size_t len,
   // in-flight bound and the peer's turnaround allow it and no older
   // frame is waiting; otherwise tick() starts it.
   startPending_(nowMs);
-  return true;
+  return f->cnt != 0;
 }
 
 bool ArqSession::tx(const uint8_t* frame, size_t len, uint32_t nowMs) {
@@ -227,19 +235,14 @@ bool ArqSession::tx(const uint8_t* frame, size_t len, uint32_t nowMs) {
     ++stats_.txTooBig;
     return false;
   }
-  // One fragment below the transport's minimum frame never arrives (the
-  // chip drops it silently) and cannot be split further: refuse here
-  // instead of burning the retry ladder on it (section 6).
-  if (4 + len < t_->minFrameLen() && len <= fragBudget_(len)) {
-    ++stats_.txTooBig;
-    return false;
-  }
+  const uint16_t c = (uint16_t)l2Crc16(frame, len);
   TxFrame* f = freeFrame_();
   // Park instead of allocating past the ACKed window: after an
   // out-of-order retirement a slot can be free while nextSeq_ still
   // sits beyond lastCum_+W — such a frame would be overflow-dropped by
   // the receiver and burn 5 retries. Park (no seq, no counters beyond
-  // admission); promotion re-checks on every ack tick.
+  // admission); promotion re-checks on every ack tick. The CRC trailer
+  // is appended in place (protocol v2): no stack temporary.
   if (f == nullptr || seqWouldOverflow_()) {
     if (backlogCount_ >= kBacklog) {
       ++stats_.txWindowOverflow;
@@ -247,12 +250,17 @@ bool ArqSession::tx(const uint8_t* frame, size_t len, uint32_t nowMs) {
     }
     const size_t slot = (backlogHead_ + backlogCount_) % kBacklog;
     memcpy(backlog_[slot], frame, len);
-    backlogLen_[slot] = (uint16_t)len;
+    backlog_[slot][len] = (uint8_t)(c >> 8);
+    backlog_[slot][len + 1] = (uint8_t)c;
+    backlogLen_[slot] = (uint16_t)(len + 2);
     ++backlogCount_;
     ++stats_.txFrames;  // accepted: parked frames count on admission
     return true;
   }
-  const bool ok = enqueueWindow_(frame, len, nowMs, f);
+  memcpy(f->frame, frame, len);
+  f->frame[len] = (uint8_t)(c >> 8);
+  f->frame[len + 1] = (uint8_t)c;
+  const bool ok = enqueueWindow_(len + 2, nowMs, f);
   if (ok) ++stats_.txFrames;
   return ok;
 }
@@ -267,8 +275,10 @@ void ArqSession::promoteBacklog_(uint32_t nowMs) {
     const size_t slot = backlogHead_;
     const uint16_t len = backlogLen_[slot];
     // Promote into the now-free slot WITHOUT re-counting txFrames (the
-    // frame was counted when it was parked).
-    enqueueWindow_(backlog_[slot], len, nowMs, f);
+    // frame was counted when it was parked). The wire frame (with its
+    // trailer) copies from the backlog slot.
+    memcpy(f->frame, backlog_[slot], len);
+    enqueueWindow_(len, nowMs, f);
     backlogHead_ = (backlogHead_ + 1) % kBacklog;
     --backlogCount_;
   }
@@ -278,7 +288,13 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
   L2Pdu h;
   const uint8_t* pl;
   size_t pn;
-  if (!l2Decode(raw, len, &h, &pl, &pn)) return;
+  bool crcOk = true;
+  if (!l2Decode(raw, len, &h, &pl, &pn, &crcOk)) {
+    // P-34: a PDU whose trailer does not match is dropped at decode and
+    // counted; no other counter or state moves.
+    if (!crcOk) ++stats_.rxCrcFail;
+    return;
+  }
   if (h.ftype == L2_ACK) {
     const uint16_t cum = h.seq;
     const uint8_t bitmap = (uint8_t)((h.fragIdx << 4) | h.fragCnt);
@@ -381,6 +397,9 @@ void ArqSession::onPdu(const uint8_t* raw, size_t len, uint32_t nowMs) {
       case FragRx::META_CONFLICT:
         ++stats_.metaConflict;
         break;                           // fall through to report
+      case FragRx::CRC_FAIL:
+        ++stats_.rxFrameFail;            // complete frame, bad trailer
+        break;   // ordinary partial slot: the common tail NAKs it back
       case FragRx::ACCEPTED:
         break;
     }
@@ -460,21 +479,17 @@ void ArqSession::onTransportSendFailed(uint32_t nowMs) {
 
 void ArqSession::emitAck_() {
   const RxReport rep = reasm_.report();
-  uint8_t wire[L2_PADDED_LEN] = {0};
+  uint8_t wire[L2_PDU_OVERHEAD];  // exactly the FLRC minimum (6 bytes)
   const size_t n = l2EncodeAck(reasm_.rcvCum(), rep.ackBitmap, wire,
                                sizeof(wire));
-  // Below the transport's minimum frame: the zero-padded form (5.2).
-  const size_t wlen = (n && t_->minFrameLen() > n) ? L2_PADDED_LEN : n;
-  if (wlen && t_->send(wire, wlen)) ++stats_.ackSent;
+  if (n && t_->send(wire, n)) ++stats_.ackSent;
 }
 
 void ArqSession::emitNak_(const RxReport& rep) {
-  uint8_t wire[16] = {0};
+  uint8_t wire[L2_PDU_MAX];  // a 4-entry NAK is 6 + 12 = 18 bytes
   const size_t n = l2EncodeNak(rep.nakSeqs, rep.nakMasks, rep.nakCount,
                                wire, sizeof(wire));
-  // Same for the empty NAK (5.3); a NAK with entries is 7 B and up.
-  const size_t wlen = (n && t_->minFrameLen() > n) ? L2_PADDED_LEN : n;
-  if (wlen && t_->send(wire, wlen)) ++stats_.nakSent;
+  if (n && t_->send(wire, n)) ++stats_.nakSent;
 }
 
 }  // namespace flr

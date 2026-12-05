@@ -339,12 +339,13 @@ static void test_nak_retransmit_waits_for_peer_turnaround() {
 }
 
 // 6. P-25 and P-26, end to end. A is paced like the FLRC transport (one
-//    frame in flight, 3 ms after an ACK) and fragments at the FLRC budget
-//    with the 6-byte minimum; B keeps the defaults. Three FLRC-shaped
-//    frames written back-to-back arrive byte-exact and A never has two
-//    frames started.
+//    frame in flight, 3 ms after an ACK) and fragments at the FLRC
+//    budget (121: MTU 127 minus the 6-byte PDU overhead) with the
+//    6-byte minimum; B keeps the defaults. Three FLRC-shaped frames
+//    written back-to-back arrive byte-exact and A never has two frames
+//    started.
 static void test_paced_pair_delivers_with_one_frame_in_flight() {
-  PacingNode n; n.init(1, 3, 123, 6);
+  PacingNode n; n.init(1, 3, 121, 6);
   static const size_t lens[3] = {124, 247, 512};
   static uint8_t frames[3][flr::L3_MAX];
   for (size_t k = 0; k < 3; ++k) {
@@ -363,7 +364,8 @@ static void test_paced_pair_delivers_with_one_frame_in_flight() {
                                   (uint32_t)lens[k]);
   }
   // Each frame starts 3 ms after A processed the ACK of the one before
-  // (processed at 2 and 6): 247 = 122 + 122 + 3, 512 = 4 * 123 + 20.
+  // (processed at 2 and 6): 124 = 121 + 5, 247 = 121 + 121 + 7, 512 =
+  // 121 * 4 + 30 (the wire lengths carry the 2-byte frame trailer).
   ASSERT_SENDS(dataSends(n.ta, 2), {5, 0, 0}, {5, 1, 0}, {5, 2, 0});
   ASSERT_SENDS(dataSends(n.ta, 3), {9, 0, 0}, {9, 1, 0}, {9, 2, 0}, {9, 3, 0},
                {9, 4, 0});

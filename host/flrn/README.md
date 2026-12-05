@@ -22,7 +22,7 @@ Requires Python 3.10+ and a FLRNode bridge on USB (CH340, 921600 8N1).
 | Command | What it does |
 | --- | --- |
 | `flrn scan` | find CH340 bridges on USB, show fw / mode / channel / MAC |
-| `flrn stats PORT` | live ARQ counters (14-key schema, `--watch` to poll) |
+| `flrn stats PORT` | live ARQ counters (20-key schema, `--watch` to poll) |
 | `flrn config get KEY --port P` | read a setting (channel, tx_power, …) |
 | `flrn config set KEY VAL --all-bridges` | apply to both bridges (clamped, persisted) |
 | `flrn test PORT_A PORT_B` | over-air link test: 50 frames must all arrive in order and unchanged (PASS/exit 0, otherwise FAIL/exit 1) + ARQ counters |

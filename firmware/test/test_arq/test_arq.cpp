@@ -1,5 +1,6 @@
 #include <unity.h>
 #include <stdio.h>
+#include <string.h>
 #include <string>
 #include <vector>
 #include "../mock_transport.h"
@@ -44,6 +45,25 @@ static size_t mkFrag(uint16_t seq, uint8_t idx, uint8_t cnt,
   return flr::l2Encode(h, d, n, wire, cap);
 }
 
+// Build the L3 WIRE frame an on-air sender fragments: the L3 bytes plus
+// the CRC-16 trailer (protocol v2, P-36). out needs L + 2 bytes.
+static size_t l3Wire(const uint8_t* f, size_t L, uint8_t* out) {
+  memcpy(out, f, L);
+  const uint16_t c = (uint16_t)flr::l2Crc16(f, L);
+  out[L] = (uint8_t)(c >> 8);
+  out[L + 1] = (uint8_t)c;
+  return L + 2;
+}
+
+// Craft one complete single-fragment DATA PDU whose payload is the
+// 4-byte frame p plus its trailer (a frame a real sender would emit).
+static size_t mkFragFramed(uint16_t seq, const uint8_t* p, size_t L,
+                           uint8_t* wire, size_t cap) {
+  uint8_t wf[L + 2];
+  const size_t wl = l3Wire(p, L, wf);
+  return mkFrag(seq, 0, 1, wf, wl, wire, cap);
+}
+
 static void test_tx_single_frame_on_air() {
   MockTransport a, b; RadioCapture cap; flr::ArqSession s;
   sessionSetup(a, b, cap, s);
@@ -58,7 +78,10 @@ static void test_tx_single_frame_on_air() {
   TEST_ASSERT_EQUAL_UINT16(1, h.seq);          // first seq is 1
   TEST_ASSERT_EQUAL_UINT8(0, h.fragIdx);
   TEST_ASSERT_EQUAL_UINT8(1, h.fragCnt);
-  TEST_ASSERT_EQUAL_UINT32(10, (uint32_t)pn);
+  // The fragment payload carries the frame PLUS its CRC-16 trailer
+  // (protocol v2): 10 + 2 bytes inside a 4 + 12 + 2 PDU.
+  TEST_ASSERT_EQUAL_UINT32(12, (uint32_t)pn);
+  TEST_ASSERT_EQUAL_UINT32(18, (uint32_t)cap.pdus[0].size());
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().txFrames);
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().txFrags);
 }
@@ -206,11 +229,9 @@ static void test_covered_ladder_expiry() {
 static void test_stale_is_silent() {
   MockTransport a, b; RadioCapture cap; flr::ArqSession s;
   sessionSetup(a, b, cap, s);
-  uint8_t f[4] = {0, 0, 0, 0};
-  flr::L2Pdu h{};
-  h.ftype = flr::L2_DATA_FRAG; h.seq = 1; h.fragIdx = 0; h.fragCnt = 1;
-  uint8_t pdu[8];
-  const size_t pn = flr::l2Encode(h, f, 4, pdu, sizeof(pdu));
+  const uint8_t f[4] = {0, 0, 0, 0};
+  uint8_t pdu[16];
+  const size_t pn = mkFragFramed(1, f, 4, pdu, sizeof(pdu));
   s.onPdu(pdu, pn, 10);                          // completes: rcvCum = 1
   const uint32_t acksBefore = s.stats().ackSent;
   const uint32_t dupsBefore = s.stats().rxDups;
@@ -322,13 +343,14 @@ static void test_p10_overflow_empty_nak() {
   n.init();
   // Baseline first: window policing is a POST-baseline behaviour (a
   // rebooting receiver baselines on first contact instead — see the
-  // reboot-resync test); P-10 tests the enforcement after it.
+  // reboot-resync test); P-10 tests the enforcement after it. The
+  // crafted frame carries the frame trailer, like any sender's.
   const uint8_t p[4] = {1, 2, 3, 4};
   uint8_t wire[16];
-  size_t w = mkFrag(1, 0, 1, p, 4, wire, sizeof(wire));
+  size_t w = mkFragFramed(1, p, 4, wire, sizeof(wire));
   TEST_ASSERT_TRUE(n.ta.send(wire, w));       // baselines sb at rcvCum=1
   n.step(0);
-  w = mkFrag(50, 0, 1, p, 4, wire, sizeof(wire));
+  w = mkFrag(50, 0, 1, p, 4, wire, sizeof(wire));  // dropped: no verify
   TEST_ASSERT_TRUE(n.ta.send(wire, w));       // 50 >> rcvCum+8
   n.step(5);
   TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxWindowOverflow);
@@ -438,8 +460,12 @@ static void test_nak_gap_lists_lower_missing_only() {
   sessionSetup(a, b, cap, s);
   static uint8_t f[500];
   for (size_t i = 0; i < 500; ++i) f[i] = (uint8_t)(i ^ 0x3C);
+  // The wire frame (fragmentation input) carries the CRC-16 trailer:
+  // 502 bytes at the 244-byte budget -> fragments 244, 244, 14.
+  static uint8_t wf[502];
+  const size_t wl = l3Wire(f, 500, wf);
   uint8_t wire[300]; size_t w;
-  w = mkFrag(1, 1, 3, f + 246, 246, wire, sizeof(wire));  // frag 0 LOST
+  w = mkFrag(1, 1, 3, wf + 244, 244, wire, sizeof(wire));  // frag 0 LOST
   s.onPdu(wire, w, 0);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().nakSent);
@@ -452,15 +478,16 @@ static void test_nak_gap_lists_lower_missing_only() {
   TEST_ASSERT_EQUAL_UINT8(0x01, pl[2]);    // fragment 0 ONLY (not 0x05)
   // burst tail arrives: the lower gap re-NAKs fragment 0, still nothing
   // above the arriving index is requested
-  w = mkFrag(1, 2, 3, f + 492, 8, wire, sizeof(wire));
+  w = mkFrag(1, 2, 3, wf + 488, wl - 488, wire, sizeof(wire));
   s.onPdu(wire, w, 5);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().nakSent);
   TEST_ASSERT_TRUE(flr::l2Decode(cap.pdus[1].data(), cap.pdus[1].size(),
                                  &h, &pl, &pn));
   TEST_ASSERT_EQUAL_UINT8(0x01, pl[2]);
-  // fragment 0 arrives: completes, delivers, ACKs — no further NAK
-  w = mkFrag(1, 0, 3, f, 246, wire, sizeof(wire));
+  // fragment 0 arrives: completes (trailer checks out), delivers,
+  // ACKs — no further NAK
+  w = mkFrag(1, 0, 3, wf, 244, wire, sizeof(wire));
   s.onPdu(wire, w, 10);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().nakSent);
@@ -474,8 +501,11 @@ static void test_nak_from_tick_after_age_threshold() {
   MockTransport a, b; RadioCapture cap; flr::ArqSession s;
   sessionSetup(a, b, cap, s);
   static uint8_t f[500];
+  for (size_t i = 0; i < 500; ++i) f[i] = (uint8_t)(i ^ 0x3C);
+  static uint8_t wf[502];
+  const size_t wl = l3Wire(f, 500, wf);   // never completes: no verify
   uint8_t wire[300]; size_t w;
-  w = mkFrag(1, 0, 3, f, 246, wire, sizeof(wire));  // frags 1..2 missing
+  w = mkFrag(1, 0, 3, wf, 244, wire, sizeof(wire));  // frags 1..2 missing
   s.onPdu(wire, w, 0);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(0, s.stats().nakSent);   // idx 0: never NAKs
@@ -490,7 +520,7 @@ static void test_nak_from_tick_after_age_threshold() {
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().nakSent);
   // a stored fragment re-arms the latch
-  w = mkFrag(1, 2, 3, f + 492, 8, wire, sizeof(wire));
+  w = mkFrag(1, 2, 3, wf + 488, wl - 488, wire, sizeof(wire));
   s.onPdu(wire, w, 210);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().nakSent);   // lower-gap NAK (frag 1)
@@ -512,12 +542,15 @@ static void test_receiver_reboot_baselines_mid_stream() {
   for (size_t i = 0; i < 500; ++i) f[i] = (uint8_t)(i ^ 0x5C);
   // Sender mid-stream at seq 40000, receiver just booted (rcvCum 0, no
   // baseline): the burst must deliver and baseline there, NOT overflow.
+  // The wire frame carries the trailer: 502 bytes -> 244 + 244 + 14.
+  static uint8_t wf[502];
+  const size_t wl = l3Wire(f, 500, wf);
   uint8_t wire[300]; size_t w;
-  w = mkFrag(40000, 0, 3, f, 246, wire, sizeof(wire));
+  w = mkFrag(40000, 0, 3, wf, 244, wire, sizeof(wire));
   s.onPdu(wire, w, 0);
-  w = mkFrag(40000, 1, 3, f + 246, 246, wire, sizeof(wire));
+  w = mkFrag(40000, 1, 3, wf + 244, 244, wire, sizeof(wire));
   s.onPdu(wire, w, 3);
-  w = mkFrag(40000, 2, 3, f + 492, 8, wire, sizeof(wire));
+  w = mkFrag(40000, 2, 3, wf + 488, wl - 488, wire, sizeof(wire));
   s.onPdu(wire, w, 6);
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(0, s.stats().rxWindowOverflow);  // no overflow
@@ -532,7 +565,7 @@ static void test_receiver_reboot_baselines_mid_stream() {
   TEST_ASSERT_EQUAL_UINT16(40000, h.seq);
   // post-baseline: the window is now 40001..40008 and enforcement is on
   uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-  w = mkFrag(40001, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(40001, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 10);
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().rxDelivered);
 }
@@ -580,11 +613,11 @@ static void test_ack_on_out_of_order_completion() {
   sessionSetup(a, b, cap, s);
   uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   uint8_t wire[16]; size_t w;
-  w = mkFrag(1, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(1, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 0);                      // cum 0 -> 1: ACK 1
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().ackSent);
-  w = mkFrag(3, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(3, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 5);                      // complete but blocked by 2
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().ackSent);   // 5.2: completion ACK
@@ -595,7 +628,7 @@ static void test_ack_on_out_of_order_completion() {
   TEST_ASSERT_EQUAL_UINT16(1, h.seq);               // cum unchanged
   TEST_ASSERT_EQUAL_UINT8(0x40, (uint8_t)((h.fragIdx << 4) | h.fragCnt));
   TEST_ASSERT_EQUAL_UINT32(0, s.stats().nakSent);   // no NAK rides along
-  w = mkFrag(2, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(2, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 10);                     // cum 1 -> 3 (2 and 3 deliver)
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(3, s.stats().ackSent);
@@ -611,11 +644,11 @@ static void test_ack_on_tick_gc_advance() {
   sessionSetup(a, b, cap, s);
   uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   uint8_t wire[16]; size_t w;
-  w = mkFrag(1, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(1, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 0);                      // cum 0 -> 1: ACK 1
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().ackSent);
-  w = mkFrag(3, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(3, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 10);  // complete witness behind the ABSENT seq 2
   b.pump();
   TEST_ASSERT_EQUAL_UINT32(2, s.stats().ackSent);
@@ -655,10 +688,10 @@ static size_t dataFragsSeen(const std::vector<std::vector<uint8_t>>& rx,
 
 static void mtu_123_five_frags() {
   TwoNode n;
-  n.init(0, 123);
+  n.init(0, 121);
   static uint8_t f[flr::L3_MAX];
   for (size_t i = 0; i < flr::L3_MAX; ++i) f[i] = (uint8_t)(i * 3 + 1);
-  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // 512 B @ 123 -> 5 frags
+  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // 514 wire @ 121 -> 5 frags
   n.run(0, 200);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[0].data(), flr::L3_MAX);
@@ -672,7 +705,7 @@ static void mtu_default_unchanged() {
   TwoNode n;
   n.init();
   static uint8_t f[flr::L3_MAX];
-  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // default 246 -> 3 frags
+  TEST_ASSERT_TRUE(n.sa.tx(f, flr::L3_MAX, 0));  // default 244 -> 3 frags
   n.run(0, 200);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   size_t maxLen = 0;
@@ -872,10 +905,11 @@ static uint8_t lastAckBitmap(const RadioCapture& cap) {
 
 // Baseline the receiver's rcvCum at `cum` with one crafted single-
 // fragment frame (the first completion baselines wherever it lands).
+// The crafted frame carries the trailer, like any sender's.
 static void plantCum(TwoNode& n, uint16_t cum) {
   const uint8_t p[4] = {1, 2, 3, 4};
   uint8_t wire[16];
-  const size_t w = mkFrag(cum, 0, 1, p, 4, wire, sizeof(wire));
+  const size_t w = mkFragFramed(cum, p, 4, wire, sizeof(wire));
   TEST_ASSERT_TRUE(n.ta.send(wire, w));
   n.step(0);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
@@ -1073,11 +1107,11 @@ static void test_stale_and_overflow_retry_are_reacked() {
   sessionSetup(a, b, cap, s);
   const uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   uint8_t wire[16]; size_t w;
-  w = mkFrag(100, 0, 1, p, 8, wire, sizeof(wire));
-  s.onPdu(wire, w, 0);                        // cum -> 100
+  w = mkFragFramed(100, p, 8, wire, sizeof(wire));
+  s.onPdu(wire, w, 0);                        // cum -> 100 (trailer ok)
   w = mkFrag(101, 0, 2, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 1);                        // partial slot 101
-  w = mkFrag(102, 0, 1, p, 8, wire, sizeof(wire));
+  w = mkFragFramed(102, p, 8, wire, sizeof(wire));
   s.onPdu(wire, w, 2);                        // complete, blocked slot 102
   b.pump();
   const uint32_t acks0 = s.stats().ackSent;
@@ -1121,14 +1155,14 @@ static void test_reset_into_dirty_window() {
   n.init();
   const uint8_t dirty[4] = {0xA1, 0xA2, 0xA3, 0xA4};
   uint8_t wire[16]; size_t w;
-  w = mkFrag(10, 0, 1, dirty, 4, wire, sizeof(wire));
+  w = mkFragFramed(10, dirty, 4, wire, sizeof(wire));
   TEST_ASSERT_TRUE(n.ta.send(wire, w));       // baseline: cum -> 10
   n.step(0);
   w = mkFrag(11, 0, 2, dirty, 4, wire, sizeof(wire));
   TEST_ASSERT_TRUE(n.ta.send(wire, w));       // half of "frame 11"
   n.step(1);
-  w = mkFrag(12, 0, 1, dirty, 4, wire, sizeof(wire));
-  TEST_ASSERT_TRUE(n.ta.send(wire, w));       // complete, blocked
+  w = mkFragFramed(12, dirty, 4, wire, sizeof(wire));
+  TEST_ASSERT_TRUE(n.ta.send(wire, w));       // complete, blocked (trailer ok)
   n.step(2);
   TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
   n.ta.onFrame(nullptr, nullptr);             // the planted frames' ACKs
@@ -1176,19 +1210,19 @@ static void test_resync_acks_are_idempotent() {
   TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
 }
 
-// 9 (PIN, known limitation — protocol.md §5.4 residual). Inside W of
+// 9 (PIN, the no-wipe band — protocol.md §5.4 residual). Inside W of
 // the peer's cum the resync keeps or re-keys SEQs WITHOUT the slot
 // wipe (the wipe needs the fragment >= W behind rcv_cum): leftover
 // partial slots above the cum share SEQs with the fresh frames and
-// merge or substitute. Characterisation: pins today's behaviour
-// exactly, merged frames and silent counters included.
+// MERGE. In protocol v2 the frame trailer catches every such merge:
+// the frame is rejected (rx_frame_fail), the ARQ re-fetches the merged
+// fragments and the frame then delivers byte-exact, once.
 static void test_sender_reset_without_wipe_band() {
   static uint8_t f[500];
   // --- cum 5, 3 frames queued (the first one 3 fragments), a leftover
-  // cnt-3 partial at 6: the foreign ACK re-keys frame 1 to SEQ 6, whose
-  // slot already holds the old fragment 0. Fragment 0 arrives as a DUP
-  // (old bytes kept), fragments 1..2 store fresh: frame 1 delivers as
-  // the old fragment 0 plus its own fragments 1 and 2. No counter moves.
+  // cnt-3 partial at 6: the re-keyed frame 1 lands on the leftover slot,
+  // its fragment 0 arrives as a DUP of the old one, the completion
+  // merges old bytes and fails the trailer, and the ARQ repairs it.
   {
     TwoNode n;
     n.init();
@@ -1212,21 +1246,21 @@ static void test_sender_reset_without_wipe_band() {
     n.run(n.curT, n.curT + 400);
     TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)n.delivered.size());
     TEST_ASSERT_EQUAL_UINT32(500, (uint32_t)n.delivered[1].size());
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(dirty, n.delivered[1].data(), 4);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(f + 246, n.delivered[1].data() + 246, 254);
+    f[0] = 71;
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1].data(), 500);  // repaired
     f[0] = 72;
     TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[2].data(), 20);
     f[0] = 73;
     TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[3].data(), 20);
+    TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxFrameFail);  // merge caught
     TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
     TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
   }
   // --- cum 6, 8 frames queued (frame 7 is 2 fragments), a leftover
   // cnt-2 partial at 7: the ACK cum 6 is NOT foreign (the cum is within
-  // the allocation), so frames 1..6 retire as delivered without being
-  // delivered; frames 7..8 are accepted positionally: frame 7 delivers
-  // merged (old fragment 0 bytes + fragment 1 behind the 4-byte
-  // fragSize the leftover taught), frame 8 alone is correct.
+  // the allocation), so frames 1..6 retire as delivered WITHOUT being
+  // delivered (the loss residual); frame 7 merges with the leftover,
+  // fails the trailer, and is repaired; frame 8 alone is correct.
   {
     TwoNode n;
     n.init();
@@ -1253,11 +1287,11 @@ static void test_sender_reset_without_wipe_band() {
     }
     n.run(n.curT, n.curT + 400);
     TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
-    TEST_ASSERT_EQUAL_UINT32(58, (uint32_t)n.delivered[1].size());
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(dirty, n.delivered[1].data(), 4);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(g + 246, n.delivered[1].data() + 4, 54);
+    TEST_ASSERT_EQUAL_UINT32(300, (uint32_t)n.delivered[1].size());
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(g, n.delivered[1].data(), 300);  // repaired
     f[0] = 87;
     TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[2].data(), 20);
+    TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxFrameFail);  // merge caught
     TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
     TEST_ASSERT_EQUAL_UINT32(0, n.sb.stats().metaConflict);
   }
@@ -1407,6 +1441,309 @@ static void test_lost_final_ack_does_not_drop_the_frame() {
   TEST_ASSERT_EQUAL_UINT32(6, n.sa.stats().txRetries);  // 3 + 3, bounded
 }
 
+// ---- Protocol v2: CRC checks (P-34, P-36, P-37) ----
+
+// Transport that flips one bit in the first payload byte of its first
+// PDU: air corruption that still reaches the receiver.
+struct CorruptFirstPdu : MockTransport {
+  bool armed = true;
+  bool send(const uint8_t* d, size_t n) override {
+    if (armed && n > flr::L2_PDU_OVERHEAD) {
+      armed = false;
+      uint8_t copy[300];
+      memcpy(copy, d, n);
+      copy[4] ^= 0x01;
+      return MockTransport::send(copy, n);
+    }
+    return MockTransport::send(d, n);
+  }
+};
+
+// P-34. A corrupted fragment is dropped at decode (rx_crc_fail), the
+// gap NAK brings it back, and the frame delivers exactly once with
+// nothing dropped.
+static void test_corrupt_fragment_lost_then_recovered() {
+  CorruptFirstPdu ta, tb;
+  flr::ArqSession sa, sb;
+  std::vector<std::vector<uint8_t>> delivered;
+  uint32_t curT = 0;
+  ta.wire(&tb); tb.wire(&ta);
+  sa.begin(&ta, 0); sb.begin(&tb, 0);
+  sb.onDelivered([](void* c, const uint8_t* d, size_t n) {
+    static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d,
+                                                                     d + n);
+  }, &delivered);
+  ta.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
+    static_cast<flr::ArqSession*>(c)->onPdu(d, n, 0);
+  }, &sa);
+  tb.onFrame([](void* c, const uint8_t* d, size_t n, int16_t) {
+    static_cast<flr::ArqSession*>(c)->onPdu(d, n, 0);
+  }, &sb);
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 11);
+  TEST_ASSERT_TRUE(sa.tx(f, 300, 0));   // seq 1: frag 0 corrupted on air
+  for (uint32_t t = 0; t < 300; t += 5) {
+    sa.tick(t); sb.tick(t);
+    ta.pump(); tb.pump();
+  }
+  TEST_ASSERT_EQUAL_UINT32(1, sb.stats().rxCrcFail);   // counted, once
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, delivered[0].data(), 300);
+  TEST_ASSERT_EQUAL_UINT32(0, sa.stats().txDropped);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sa.stats().txRetries);
+}
+
+// P-34. A PDU whose header is corrupted touches NOTHING: it is dropped
+// at decode (rx_crc_fail) before stale/overflow classification, and no
+// ACK goes out for it.
+static void test_corrupt_header_touches_nothing() {
+  MockTransport a, b; RadioCapture cap; flr::ArqSession s;
+  sessionSetup(a, b, cap, s);
+  const uint8_t p[4] = {1, 2, 3, 4};
+  uint8_t wire[16];
+  size_t w = mkFragFramed(1, p, 4, wire, sizeof(wire));
+  s.onPdu(wire, w, 0);                        // baseline: cum -> 1
+  b.pump();
+  const uint32_t stale0 = s.stats().rxStale;
+  const uint32_t overflow0 = s.stats().rxWindowOverflow;
+  const uint32_t acks0 = s.stats().ackSent;
+  // A RETRY-marked stale fragment with its SEQ field corrupted.
+  flr::L2Pdu h{};
+  h.ftype = flr::L2_DATA_FRAG; h.flags = flr::L2_FLAG_RETRY;
+  h.seq = 1; h.fragIdx = 0; h.fragCnt = 1;
+  const uint8_t pl[3] = {1, 2, 3};
+  w = flr::l2Encode(h, pl, 3, wire, sizeof(wire));
+  wire[1] ^= 0x01;                            // SEQ bit flipped
+  s.onPdu(wire, w, 10);
+  b.pump();
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().rxCrcFail);  // decode rejection
+  TEST_ASSERT_EQUAL_UINT32(stale0, s.stats().rxStale);
+  TEST_ASSERT_EQUAL_UINT32(overflow0, s.stats().rxWindowOverflow);
+  TEST_ASSERT_EQUAL_UINT32(acks0, s.stats().ackSent);
+  // ... and a VALID stale RETRY still gets its re-ACK afterwards.
+  w = mkFragFramed(1, p, 4, wire, sizeof(wire));
+  flr::L2Pdu d{}; d.ftype = flr::L2_DATA_FRAG;
+  d.flags = flr::L2_FLAG_RETRY; d.seq = 1; d.fragIdx = 0; d.fragCnt = 1;
+  w = flr::l2Encode(d, pl, 3, wire, sizeof(wire));  // trailer-less: stale
+  s.onPdu(wire, w, 15);
+  b.pump();
+  TEST_ASSERT_EQUAL_UINT32(stale0 + 1, s.stats().rxStale);
+  TEST_ASSERT_EQUAL_UINT32(acks0 + 1, s.stats().ackSent);  // re-ACK (P-32)
+}
+
+// P-34. A corrupted cumulative ACK is ignored: the frame is not
+// retired, the ladder retransmits it, and the peer delivers it once.
+static void test_corrupt_ack_ignored() {
+  TwoNode n;
+  n.init();
+  static uint8_t f[20];
+  for (int i = 0; i < 20; ++i) f[i] = (uint8_t)(i * 3 + 1);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 20, 0));
+  n.step(1);                    // B delivers the frame, ACK queued
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  n.ta.onFrame(nullptr, nullptr);   // the real ACK is "lost" on the way
+  n.ta.pump();
+  n.ta.onFrame(twoNodeFeedA, &n);
+  uint8_t ack[6];
+  const size_t an = flr::l2EncodeAck(1, 0, ack, sizeof(ack));
+  ack[1] ^= 0x01;               // SEQ byte corrupted: CRC fails
+  n.sa.onPdu(ack, an, 2);       // ignored
+  n.run(2, 300);                // the ladder repeats; the re-ACK retires
+  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txRetries);  // retransmitted
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());  // once
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, n.sb.stats().rxStale); // re-ACKed
+}
+
+// P-34. A corrupted NAK is ignored: nothing retransmits.
+static void test_corrupt_nak_ignored() {
+  TwoNode n;
+  n.init();
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 7 + 5);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 300, 0));   // seq 1: 2 fragments
+  n.step(1);                              // both land; B ACKs
+  n.ta.onFrame(nullptr, nullptr);         // the ACK is lost
+  n.ta.pump();
+  n.ta.onFrame(twoNodeFeedA, &n);
+  const uint16_t seqs[1] = {1};
+  const uint8_t masks[1] = {0x02};        // fragment 1 requested
+  uint8_t nak[16];
+  const size_t nn = flr::l2EncodeNak(seqs, masks, 1, nak, sizeof(nak));
+  nak[6] ^= 0x01;                         // first payload byte corrupted
+  n.sa.onPdu(nak, nn, 2);                 // ignored
+  n.step(3);
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txRetries);
+  n.run(3, 300);                          // real flow: lost ACK -> re-ACK
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+}
+
+// P-36. A frame that completes early (out of order, behind a delivered
+// lower frame) with a merged bad fragment: never in the ACK bitmap,
+// repaired by the ARQ within 60 ms, counted once.
+static void test_frame_fail_out_of_order_recovered() {
+  TwoNode n;
+  n.init();
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 5);
+  static uint8_t junk[244];
+  memset(junk, 0x5A, sizeof(junk));
+  uint8_t wire[300]; size_t w;
+  // Frame 1 delivers normally: the receiver is post-baseline at cum 1.
+  static uint8_t first[20];
+  for (int i = 0; i < 20; ++i) first[i] = (uint8_t)(i * 3 + 1);
+  TEST_ASSERT_TRUE(n.sa.tx(first, 20, 0));
+  n.run(0, 40);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  // Leftover garbage as fragment 0 of seq 2 (cnt 2, full-size shape).
+  w = mkFrag(2, 0, 2, junk, 244, wire, sizeof(wire));
+  TEST_ASSERT_TRUE(n.ta.send(wire, w));
+  n.step(41);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 300, n.curT));  // seq 2: 244 + 58 wire
+  n.step(42);  // frag 0 DUPs the garbage, frag 1 completes -> CRC_FAIL
+  TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxFrameFail);
+  // A neighbouring frame completes out of order: the failed slot is in
+  // no bitmap (the ACK reports only seq 3, never seq 2).
+  const uint8_t p[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  w = mkFragFramed(3, p, 8, wire, sizeof(wire));
+  TEST_ASSERT_TRUE(n.ta.send(wire, w));
+  n.step(43);
+  n.step(44);   // the completion ACK crosses back to A
+  // The failed slot never appears as complete: every ACK reports only
+  // what IS complete, and seq 2 shows up in none of them.
+  bool sawReport = false;
+  for (auto& pdu : n.saRx) {
+    flr::L2Pdu h; const uint8_t* pl; size_t pn;
+    if (flr::l2Decode(pdu.data(), pdu.size(), &h, &pl, &pn) &&
+        h.ftype == flr::L2_ACK) {
+      const uint8_t bm = (uint8_t)((h.fragIdx << 4) | h.fragCnt);
+      if (bm == 0) continue;              // dup re-ACKs: nothing complete
+      TEST_ASSERT_FALSE(sawReport);       // the first report is seq 3's
+      sawReport = true;
+      TEST_ASSERT_EQUAL_UINT8(0x40, bm);  // seq 3 only, NEVER seq 2 (0x80)
+    }
+  }
+  TEST_ASSERT_TRUE(sawReport);
+  const uint32_t t0 = n.curT;
+  n.run(t0, t0 + 60);          // repaired within 60 ms (gap + aged NAK)
+  TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, n.delivered[1].data(), 300);
+  TEST_ASSERT_EQUAL_UINT32(1, n.sb.stats().rxFrameFail);  // counted once
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+}
+
+// P-36. A leftover old fragment under a SEQ the new frame reuses: the
+// completion merges old bytes with the new ones, fails the trailer
+// (rx_frame_fail), and the ARQ repairs it — the frame then delivers
+// byte-exact, once.
+static void test_frame_fail_merge_residual_repaired() {
+  MockTransport a, b; RadioCapture cap; flr::ArqSession s;
+  sessionSetup(a, b, cap, s);
+  std::vector<std::vector<uint8_t>> got;
+  s.onDelivered([](void* c, const uint8_t* d, size_t n) {
+    static_cast<std::vector<std::vector<uint8_t>>*>(c)->emplace_back(d,
+                                                                     d + n);
+  }, &got);
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 3 + 1);
+  static uint8_t wf[302];
+  const size_t wl = l3Wire(f, 300, wf);   // frags 244 + 58 at budget 244
+  // Leftover: fragment 0 of a cnt-2 slot at seq 1, 4 old bytes.
+  const uint8_t old0[4] = {0xB1, 0xB2, 0xB3, 0xB4};
+  uint8_t wire[300]; size_t w;
+  w = mkFrag(1, 0, 2, old0, 4, wire, sizeof(wire));
+  s.onPdu(wire, w, 0);
+  // The real frame: fragment 0 DUPs the old bytes, fragment 1 completes.
+  w = mkFrag(1, 0, 2, wf, 244, wire, sizeof(wire));
+  s.onPdu(wire, w, 5);
+  w = mkFrag(1, 1, 2, wf + 244, wl - 244, wire, sizeof(wire));
+  s.onPdu(wire, w, 10);
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().rxFrameFail);  // rejected
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)got.size());   // never delivered
+  // The cleared slot is an ordinary partial: the gap NAK asks fragment
+  // 0 again (the lower indices of the completing index 1).
+  b.pump();
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().nakSent);
+  // Re-fed fragment 0 (now with the real bytes) and fragment 1 again.
+  w = mkFrag(1, 0, 2, wf, 244, wire, sizeof(wire));
+  s.onPdu(wire, w, 20);
+  w = mkFrag(1, 1, 2, wf + 244, wl - 244, wire, sizeof(wire));
+  s.onPdu(wire, w, 25);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)got.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, got[0].data(), 300);  // host sees 300
+  TEST_ASSERT_EQUAL_UINT32(1, s.stats().rxFrameFail);    // still exactly one
+}
+
+// P-36. A frame whose every completion is re-corrupted (the bench's
+// FLR_FAULT_FRAME_CRC_EVERY path, replayed by hand): the sender burns
+// its retries, drops the frame, the NAKs stop, and the NEXT frame
+// delivers after the receiver's slot GC skips the permanent gap.
+static void test_frame_fail_persistent_drops_and_unblocks() {
+  TwoNode n;
+  n.init();
+  static uint8_t f[300];
+  for (size_t i = 0; i < 300; ++i) f[i] = (uint8_t)(i * 5 + 3);
+  static uint8_t junk[244];
+  memset(junk, 0x5A, sizeof(junk));
+  static uint8_t junkTail[58];
+  memset(junkTail, 0xA5, sizeof(junkTail));
+  uint8_t wire[300]; size_t w;
+  // Leftover garbage as fragment 0 of seq 1: every completion merges it.
+  w = mkFrag(1, 0, 2, junk, 244, wire, sizeof(wire));
+  TEST_ASSERT_TRUE(n.ta.send(wire, w));
+  n.step(1);
+  TEST_ASSERT_TRUE(n.sa.tx(f, 300, n.curT));
+  // Re-poison the tail slot once per loop pass (in-band garbage "from
+  // the sender"), so every completion fails until the ladder is spent.
+  const uint32_t guard = n.curT + 2000;
+  while (n.sa.stats().txDropped == 0 && n.curT < guard) {
+    n.step(n.curT + 1);
+    if (n.sa.stats().txDropped != 0) break;
+    w = mkFrag(1, 1, 2, junkTail, 58, wire, sizeof(wire));
+    n.sb.onPdu(wire, w, n.curT);
+  }
+  TEST_ASSERT_EQUAL_UINT32(1, n.sa.stats().txDropped);
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)n.delivered.size());
+  // NAKs stop: without new fragments the aged trigger stays latched.
+  const uint32_t nakAfterDrop = n.sb.stats().nakSent;
+  for (uint32_t t = 0; t < 120; t += 5) n.step(n.curT + 1);
+  TEST_ASSERT_EQUAL_UINT32(nakAfterDrop, n.sb.stats().nakSent);
+  // The next frame flows, but only after the slot GC skips the gap.
+  static uint8_t g[20];
+  for (int i = 0; i < 20; ++i) g[i] = (uint8_t)(i * 9 + 1);
+  TEST_ASSERT_TRUE(n.sa.tx(g, 20, n.curT));   // seq 2: completes, blocked
+  n.run(n.curT, n.curT + 12000);
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n.delivered.size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(g, n.delivered[0].data(), 20);
+}
+
+// P-37. The host receives exactly the L3 bytes: the frame trailer never
+// reaches the deliver callback, at every length band.
+static void test_delivered_has_no_trailer() {
+  TwoNode n;
+  n.init();
+  static const size_t lens[12] = {1, 119, 120, 121, 122, 123, 124,
+                                  243, 244, 245, 246, 512};
+  static uint8_t f[flr::L3_MAX];
+  for (size_t i = 0; i < flr::L3_MAX; ++i) f[i] = (uint8_t)(i * 7 + 5);
+  uint32_t t = 0;
+  for (size_t k = 0; k < 12; ++k) {
+    f[0] = (uint8_t)(40 + k);
+    TEST_ASSERT_TRUE(n.sa.tx(f, lens[k], t));
+    n.run(t, t + 200);
+    t += 200;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "L3 length %u", (unsigned)lens[k]);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)(k + 1),
+                                     (uint32_t)n.delivered.size(), msg);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE((uint32_t)lens[k],
+        (uint32_t)n.delivered[k].size(), msg);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY_MESSAGE(f, n.delivered[k].data(),
+        (uint32_t)lens[k], msg);
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, n.sa.stats().txDropped);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_tx_single_frame_on_air);
@@ -1449,5 +1786,13 @@ int main() {
   RUN_TEST(test_ack_before_first_allocation_is_ignored);
   RUN_TEST(test_both_reset);
   RUN_TEST(test_lost_final_ack_does_not_drop_the_frame);
+  RUN_TEST(test_corrupt_fragment_lost_then_recovered);
+  RUN_TEST(test_corrupt_header_touches_nothing);
+  RUN_TEST(test_corrupt_ack_ignored);
+  RUN_TEST(test_corrupt_nak_ignored);
+  RUN_TEST(test_frame_fail_out_of_order_recovered);
+  RUN_TEST(test_frame_fail_merge_residual_repaired);
+  RUN_TEST(test_frame_fail_persistent_drops_and_unblocks);
+  RUN_TEST(test_delivered_has_no_trailer);
   return UNITY_END();
 }

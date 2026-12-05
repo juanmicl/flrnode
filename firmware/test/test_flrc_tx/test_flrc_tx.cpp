@@ -326,28 +326,55 @@ static void no_flag_latch_is_a_noop() {
   TEST_ASSERT_EQUAL_UINT32(5, t.stats().airtimeMs);  // booked once: 5693 us
 }
 
-// ArqSession pads the 4-byte ACK to L2_PADDED_LEN whenever the transport
-// wants more than 4 bytes (protocol.md 5.2). That only holds while
-// L2_PADDED_LEN >= minFrameLen(). The two live in different headers: if
-// kFlrcMinFrame grew past 6, every ACK would be padded and then refused
-// by send() — silently, since the return value is ignored.
+// Protocol v2: the ACK is 6 bytes by construction (header 4 + CRC 2),
+// exactly the FLRC minimum, so nothing is padded and send() takes it.
+// The two live in different headers: if kFlrcMinFrame grew past 6,
+// every ACK would be refused by send() — silently, since the return
+// value is ignored.
 static void padded_ack_clears_flrc_min_frame() {
   flr::FlrcTransport t;
   beginOk(t);
-  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(t.minFrameLen(), flr::L2_PADDED_LEN);
+  TEST_ASSERT_EQUAL_UINT32(6, t.minFrameLen());
+  uint8_t ack[6];
+  TEST_ASSERT_EQUAL_UINT32(6, (uint32_t)flr::l2EncodeAck(1, 0, ack, 6));
+  TEST_ASSERT_TRUE(t.send(ack, 6));   // exactly at the minimum: accepted
+  TEST_ASSERT_EQUAL_UINT32(1, t.stats().txOk);
   flr::ArqSession s;
   s.begin(&t, 0);
   flr::L2Pdu h{};  // one-fragment DATA frame
   h.ftype = flr::L2_DATA_FRAG;
   h.seq = 1;
   h.fragCnt = 1;
-  const uint8_t pl[8] = {0};
+  // 6 frame bytes + a valid trailer, like any sender's fragment.
+  uint8_t pl[8] = {0};
+  const uint16_t c = (uint16_t)flr::l2Crc16(pl, 6);
+  pl[6] = (uint8_t)(c >> 8);
+  pl[7] = (uint8_t)c;
   uint8_t pdu[16];
   const size_t n = flr::l2Encode(h, pl, sizeof(pl), pdu, sizeof(pdu));
   TEST_ASSERT_TRUE(n > 0);
   s.onPdu(pdu, n, 0);  // slot completes -> ACK
   TEST_ASSERT_EQUAL_UINT32(1, s.stats().ackSent);  // send() took it
-  TEST_ASSERT_EQUAL_UINT32(1, t.stats().txOk);     // 6 bytes, in the FIFO
+  TEST_ASSERT_EQUAL_UINT32(2, t.stats().txOk);     // 6 bytes, in the FIFO
+}
+
+// P-38. A full-budget fragment (kFlrcMtuPayload bytes of payload) is a
+// 127-byte PDU on the wire and the transport takes it.
+static void test_max_fragment_fits_flrc_frame() {
+  flr::FlrcTransport t;
+  beginOk(t);
+  flr::L2Pdu h{};
+  h.ftype = flr::L2_DATA_FRAG;
+  h.seq = 7;
+  h.fragCnt = 5;
+  static uint8_t pl[121];
+  for (size_t i = 0; i < sizeof(pl); ++i) pl[i] = (uint8_t)i;
+  uint8_t pdu[128];
+  const size_t n = flr::l2Encode(h, pl, flr::kFlrcMtuPayload, pdu,
+                                 sizeof(pdu));
+  TEST_ASSERT_EQUAL_UINT32(127, (uint32_t)n);  // 4 + 121 + 2
+  TEST_ASSERT_TRUE(t.send(pdu, n));
+  TEST_ASSERT_EQUAL_UINT32(1, t.stats().txOk);
 }
 
 // ---- fast TX path (bench 2026-12-04): stage straight from RX ----
@@ -461,6 +488,7 @@ int main() {
   RUN_TEST(rx_does_not_hold_tx);
   RUN_TEST(no_flag_latch_is_a_noop);
   RUN_TEST(padded_ack_clears_flrc_min_frame);
+  RUN_TEST(test_max_fragment_fits_flrc_frame);
   RUN_TEST(tx_done_rearm_without_standby);
   RUN_TEST(tx_start_without_standby);
   RUN_TEST(tx_sets_its_length_then_rx_max_is_restored);
