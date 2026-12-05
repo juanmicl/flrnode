@@ -542,6 +542,50 @@ static void test_512_byte_frame_crosses() {
   TEST_ASSERT_EQUAL_UINT8_ARRAY(f, frames[0].data(), 512);
 }
 
+// ---- serial input bounded per loop pass ----
+
+// The loop pumps the radio once per pass and reads at most
+// kSerialBytesPerPass from the port before each pump: a 512-byte frame
+// read in one pass kept the radio unattended for about a millisecond
+// and cost one ACK in ten (bench 2026-12-05). Nothing may be lost on
+// the way: fed in bounded passes the frame still crosses intact.
+struct Port { const uint8_t* w; size_t n; size_t i = 0; };
+static int portNext(void* ctx) {
+  auto* s = static_cast<Port*>(ctx);
+  return s->i < s->n ? s->w[s->i++] : -1;
+}
+static void test_feed_serial_bounded_per_pass() {
+  Pair p; p.init();
+  static uint8_t f[flr::L3_MAX];
+  for (size_t i = 0; i < flr::L3_MAX; ++i) f[i] = (uint8_t)(i * 3);
+  std::vector<uint8_t> wire(1040);
+  const size_t w = flr::hdlcFrame(f, flr::L3_MAX, wire.data(), wire.size());
+  Port port{wire.data(), w};
+  size_t taken = 0, passes = 0, most = 0;
+  while (taken < w) {
+    const size_t n = flr::feedSerial(p.a.app, &port, portNext,
+                                     flr::kSerialBytesPerPass, 7);
+    TEST_ASSERT_TRUE(n <= flr::kSerialBytesPerPass);
+    if (n > most) most = n;
+    taken += n;
+    TEST_ASSERT_TRUE(++passes <= w + 2);  // a pass that reads nothing ends here
+  }
+  TEST_ASSERT_EQUAL_UINT32((uint32_t)w, (uint32_t)taken);
+  TEST_ASSERT_EQUAL_UINT32((uint32_t)flr::kSerialBytesPerPass, (uint32_t)most);
+  TEST_ASSERT_EQUAL_UINT32(
+      (uint32_t)((w + flr::kSerialBytesPerPass - 1) / flr::kSerialBytesPerPass),
+      (uint32_t)passes);
+  // The port is empty now: one more pass takes nothing.
+  TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)flr::feedSerial(
+                                  p.a.app, &port, portNext,
+                                  flr::kSerialBytesPerPass, 7));
+  p.run(0, 100);
+  auto frames = p.decodeOut();
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)frames.size());
+  TEST_ASSERT_EQUAL_UINT32(512, (uint32_t)frames[0].size());
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(f, frames[0].data(), 512);
+}
+
 // ---- short serial writes: counted, never silent ----
 
 // A sink that takes only part of a chunk (a serial driver whose TX ring
@@ -592,5 +636,6 @@ int main() {
   RUN_TEST(test_tx_power_clamped_to_caps);
   RUN_TEST(test_bridge_mtu_ctor_123);
   RUN_TEST(test_short_sink_write_counted_as_dropped);
+  RUN_TEST(test_feed_serial_bounded_per_pass);
   return UNITY_END();
 }

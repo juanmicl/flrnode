@@ -28,6 +28,11 @@ static size_t serialBytesSink(void* /*ctx*/, const uint8_t* d, size_t n) {
   return Serial.write(d, n);
 }
 
+// The port for flr::feedSerial(): the next byte, or -1.
+static int serialNextByte(void* /*ctx*/) {
+  return Serial.available() ? Serial.read() : -1;
+}
+
 #ifdef FLR_TRANSPORT_FLRC
 static flr::FlrcTransport transport;
 // FLRC fragment budget: 127 B radio frame - 6 B L2 PDU overhead (v2).
@@ -200,7 +205,10 @@ void setup() {
 
 void loop() {
   const uint32_t now = millis();
-  while (Serial.available()) s_bridge.onSerialByte((uint8_t)Serial.read(), now);
+  // At most kSerialBytesPerPass per pass, then the radio: see the
+  // constant (a 512-byte frame read in one pass cost one ACK in ten).
+  flr::feedSerial(s_bridge, nullptr, serialNextByte,
+                  flr::kSerialBytesPerPass, now);
   transport.pump();
   s_bridge.tick(now);
   yield();  // ESP8266 watchdog

@@ -95,4 +95,21 @@ class BridgeApp {
   size_t mtuPayload_ = kMtuMaxPayload;  // ARQ fragment budget (ctor)
 };
 
+// Bytes taken from the serial port per loop pass. The loop pumps the
+// radio once per pass, and on FLRC the receiver must be re-armed within
+// a quarter of a millisecond after a TX ends or the peer's ACK is
+// missed: a 512-byte frame read in one pass kept pump() away for about
+// a millisecond and cost one ACK in ten (bench 2026-12-05). The
+// driver's receive buffer absorbs what waits.
+constexpr size_t kSerialBytesPerPass = 16;
+
+// The port as feedSerial() reads it: the next byte, or a negative
+// value when nothing is left.
+using ByteSource = int (*)(void*);
+// Read at most maxBytes from the port into the bridge; returns how
+// many were taken. Context: main loop. Blocking: O(maxBytes).
+// Failure: none.
+size_t feedSerial(BridgeApp& app, void* ctx, ByteSource next,
+                  size_t maxBytes, uint32_t nowMs);
+
 }  // namespace flr

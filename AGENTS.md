@@ -165,8 +165,16 @@ protocol.md section 7.2 has the details):
 - A TX can start straight from RX, and `SetRx` straight after TX_DONE
   (bench 2026-12-04, full pair gate; datasheet table 10-2 gives 60 us
   for TX to RX, and RadioLib's `setRx` returns once BUSY falls). The
-  gate hides loss: with this flow about one ACK in eight is lost at
-  1040 kbps (STATUS.md, 2026-12-04/05; the cause is open).
+  gate hides loss: see the loop rule two bullets down.
+- After a TX ends the receiver is re-armed from `pump()`, and the
+  peer's ACK arrives 0.25-0.4 ms after TX_DONE: the loop must call
+  `pump()` within about 250 us of TX_DONE or that ACK is lost. The
+  bridge therefore reads at most `kSerialBytesPerPass` (16) bytes from
+  the serial port per pass (`flr::feedSerial`). Drained byte by byte
+  in one pass, a 512-byte frame from the host kept `pump()` away for
+  about 1 ms: with 8 frames in flight that cost one ACK in ten at
+  520 kbps, each a 60 ms wait (bench 2026-12-05). Measure the loop,
+  not only the radio: an isolated frame never loses its ACK.
 - In continuous RX the chip's data pointer moves: a frame lands at
   offset 0 or 127 (the fragment after a 127-byte one). Always read at
   the offset `GetRxBufferStatus` reports.

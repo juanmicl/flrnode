@@ -315,6 +315,18 @@ void BridgeApp::onSerialByte(uint8_t b, uint32_t nowMs) {
   def_.feed(b);
 }
 
+size_t feedSerial(BridgeApp& app, void* ctx, ByteSource next,
+                  size_t maxBytes, uint32_t nowMs) {
+  size_t n = 0;
+  while (n < maxBytes) {
+    const int b = next(ctx);
+    if (b < 0) break;
+    app.onSerialByte((uint8_t)b, nowMs);
+    ++n;
+  }
+  return n;
+}
+
 void BridgeApp::tick(uint32_t nowMs) {
   nowMs_ = nowMs;
   if (t_.takeSendFailed()) arq_.onTransportSendFailed(nowMs);

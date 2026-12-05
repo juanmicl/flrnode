@@ -769,3 +769,31 @@ hardware):
   the bridge dropped a frame at its output (o_dropped was not recorded
   in that run). To be checked with a raw capture before it is called
   either.
+- 2026-12-05 (bench, the loop fix; docs/internal/bench/loopfix.log).
+  The bridge loop read the whole serial port before pumping the radio,
+  one byte at a time, so a 512-byte frame from the host kept pump()
+  away for about 1 ms. The receiver is re-armed from pump() after a TX
+  and the peer's ACK arrives 0.25-0.4 ms later: a TX_DONE that fell
+  inside such a pass lost its ACK. With 8 frames in flight the host
+  writes the frame 8 places ahead whenever one is delivered (the same
+  size in this set), and when a 512-byte frame was delivered the burst
+  landed on the end of the 13-byte frame that follows it. Evidence
+  from the profiler build: 9 late TX_DONE services against 8 lost ACKs
+  with 8 in flight, none of either with 1 in flight. The loop now takes
+  at most 16 bytes per pass (flr::feedSerial; the test was written
+  first and seen red).
+  - 520 kbps, 8 in flight: 0 stale fragments in four passes (were 19 to
+    30); 2.49 s median = 163 kb/s (3.96 s, 102.5).
+  - 1040 kbps: 0 to 4 stale (were 1 to 8); 1.94 s median = 210 kb/s
+    (2.26 s, 180).
+  - 260 kbps: 0 stale (was 1 in every pass); 3.91 s median = 104 kb/s
+    (4.01 s).
+  - Gate with both lone-reboot tests: PASS. Native 207 cases, 12
+    environments.
+  Open: with 1 frame in flight two passes of nine stopped at frame 69.
+  The receiver's bridge delivered all 70 frames it received and
+  dropped no output byte; the host's capture ends 450 bytes into the
+  512-byte frame 69 and nothing more arrived in 60 s. The bytes stopped
+  between the bridge's output write and the host. Whether the device's
+  USB CDC or the bench script's reader is to blame is not known; it
+  has never shown with 8 in flight or in a `flrn test` soak.
