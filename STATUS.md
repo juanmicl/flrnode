@@ -714,4 +714,21 @@ hardware):
   not follow yesterday's pattern. Today 0.4% of the frames at 260 kbps,
   9% at 520 in one pass and 2.4% at 1040 (median); yesterday 1040 was
   the bad rate at 12-15%. An A/B with yesterday's firmware under today's
-  conditions follows.
+  conditions: next entry.
+- 2026-12-05 (bench, A/B under the same conditions: the firmware
+  before v2 (cb4e925's radio path) against v2, ten passes at 1040 kbps
+  and five at 520, every one 255/255 intact; log in
+  docs/internal/bench/ab-v1-v2-2026-12-05.log):
+  - 1040 kbps: stale fragments per pass 30 to 37 (median 32) with the
+    old firmware, 1 to 8 (median 4.5) with v2; capture 3.67 s median
+    (110.7 kb/s) against 2.26 s (179.8 kb/s).
+  - 520 kbps: stale 7 to 12 (median 9) against 19 to 30 (median 25);
+    capture 3.04 s median (133.6 kb/s) against 3.98 s (102.1 kb/s).
+  So the share of lost ACKs follows the firmware, not the moment, and
+  it moves in opposite directions at the two rates. One count explains
+  yesterday's 1040 figure: 255/8 = 31.9 is the number of 246-byte
+  frames in the set, and in v1 that was the only shape ending in a
+  127-byte fragment (123 + 123); with v2 it is 121 + 121 + 6 and its
+  ACK is no longer lost. Nothing in the v2 set ends in a full fragment,
+  so the 520 figure of v2 (one frame in ten) has no such candidate
+  yet. Measured per size: next entry.

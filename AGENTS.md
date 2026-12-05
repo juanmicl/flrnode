@@ -183,7 +183,8 @@ protocol.md section 7.2 has the details):
 - Measure before optimising: a `-DFLR_M1_PROFILE` build and
   `profile.py` give the microseconds of every RadioLib call. The bench
   scripts (`m4_bench.py`, `gate.py`, `rates.py`, `repeat.py`,
-  `profile.py`, `offsets.py`, `pairs.py`) live in
+  `profile.py`, `offsets.py`, `pairs.py`, `v2check.sh`, `ab_v1_v2.sh`,
+  `ackanalyze.py`, `lostframes.py`) live in
   `docs/internal/bench/`, which is git-ignored: they exist on the bench
   machine only.
 
@@ -309,6 +310,13 @@ into STATUS.md.
   default). Diag toggles persist across runs: hard-reset both boards
   before each measurement. Measure latency with the normal build: trace
   lines share the serial port with the HDLC output.
+- To prove an integrity or recovery path on hardware, use the fault
+  flags of TEST-CHECKLIST step 5 instead: `-DFLR_FAULT_PDU_CRC_EVERY=n`
+  corrupts one PDU in n at the sender and
+  `-DFLR_FAULT_FRAME_CRC_EVERY=n` one frame in n at the receiver (board
+  builds only). With n = 40 and 16 a 255-frame soak each way came out
+  intact, with rx_crc_fail 15 and rx_frame_fail 16 on each receiver
+  (2026-12-05).
 - Measure with mixed frame lengths, one frame at a time, before blaming
   the protocol: equal-length frames hide the length bugs above, and a
   burst hides them behind ARQ retries. Then repeat with several frames
