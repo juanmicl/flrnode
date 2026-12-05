@@ -318,6 +318,19 @@ into STATUS.md.
   default). Diag toggles persist across runs: hard-reset both boards
   before each measurement. Measure latency with the normal build: trace
   lines share the serial port with the HDLC output.
+- The T3S3's USB CDC holds a packet of exactly 64 bytes until more
+  output follows (ESP-IDF guide, USB Serial/JTAG console, Data
+  Buffering; the Arduino core in use, 3.0.7, sends no terminating
+  packet, and `Serial.flush()` only re-arms the ISR and waits). A host
+  that waits for one frame before it sends the next can wait forever
+  for a frame whose tail sits in that packet: `repeat.py --inflight 1`
+  stalled in its third pass every time (2026-12-05, four runs). More
+  output carries the held packet through and nothing is lost. When a
+  flow stalls, read the receiver's `rx_delivered` and `o_dropped`
+  before blaming the radio.
+- `repeat.py`'s stall probe writes a CTRL request to the receiver after
+  3 s without bytes and leaves that pass; the probe's reply is not
+  counted as a frame.
 - To prove an integrity or recovery path on hardware, use the fault
   flags of TEST-CHECKLIST step 5 instead: `-DFLR_FAULT_PDU_CRC_EVERY=n`
   corrupts one PDU in n at the sender and

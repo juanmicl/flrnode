@@ -797,3 +797,40 @@ hardware):
   between the bridge's output write and the host. Whether the device's
   USB CDC or the bench script's reader is to blame is not known; it
   has never shown with 8 in flight or in a `flrn test` soak.
+- 2026-12-05 (bench, the stall with 1 frame in flight: understood, not
+  fixed). Reproduced at will: `repeat.py --inflight 1` at 520 kbps
+  stalled in its third pass in four runs of twelve, at frame 69, never
+  in another pass. With the probe (a CTRL request written to the
+  receiver after 3 s without bytes; capture in
+  docs/internal/bench/traces/): the receiver's bridge had delivered
+  every frame and dropped no output byte; the host's kernel buffer was
+  empty and its reader alive; the stream had stopped 450 bytes into
+  the 512-byte frame 69. The bridge had written 14,427 bytes by then
+  and 14,363 had reached the host: exactly 64 bytes, one full-size USB
+  packet, were held. The reply to the probe followed the held packet
+  and everything arrived: frame 69 intact, nothing lost. The 254 of 255
+  of the first probe run was the script counting the reply's two flags
+  as a frame and closing the port early.
+  Correction to the entry above: the frame in flight is delayed, not
+  damaged.
+  Cause, documented by Espressif (ESP-IDF guide, USB Serial/JTAG
+  Controller Console, Data Buffering): data sent from the ESP32-S3 to
+  the host can get stuck in host memory, and more data unsticks it. A
+  bulk packet of exactly 64 bytes is taken as part of a longer
+  transfer and held until a short packet ends it. The Arduino core in
+  use (3.0.7) never sends that terminating packet: its ISR sends what
+  the ring holds, 64 bytes at a time, and `Serial.flush()` only re-arms
+  the ISR and waits (read in the installed framework). Upstream: PR
+  #12606 (core 3.3.9) fixes a TX hang and data loss under sustained
+  writes; the terminating packet arrives in 4.0.0.
+  What it means: with traffic flowing, the next frame carries the held
+  one, a delay of milliseconds. A host that waits for one frame before
+  sending the next can wait forever for a frame whose tail sits in
+  that packet, as the bench script did with 1 in flight. `flrn test`
+  and a busy RNS node send more before they wait, which is why the
+  soaks never showed it. Why it lands on the third pass and frame 69
+  is not known.
+  Options, none done: move the core to 4.x (every board env needs the
+  bench again); send the terminating packet from the T3S3 sink with
+  the IDF register call (to be proven on the bench); or document it
+  for hosts and have `flrn test` nudge the board after a long wait.
