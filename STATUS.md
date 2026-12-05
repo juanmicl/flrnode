@@ -732,3 +732,14 @@ hardware):
   ACK is no longer lost. Nothing in the v2 set ends in a full fragment,
   so the 520 figure of v2 (one frame in ten) has no such candidate
   yet. Measured per size: next entry.
+- 2026-12-05 (bench, v2, ACK loss by frame size, one frame at a time
+  150 ms apart, 40 frames per size; docs/internal/bench/ackloss-v2.log):
+  no ACK lost at any size at any rate. Sizes 8 to 512 bytes, last
+  fragment 1, 7, 10, 30, 66, 81, 102, 120 or 121 bytes: retries 0 in 29
+  of the 31 runs; the other two have one retry and one NAK each, a data
+  fragment lost and recovered, not an ACK. The 240-byte frame (121 +
+  121, the shape that lost every ACK at 1040 kbps in v1's flow) lost
+  none of 40 at 520 or 1040 kbps. So neither the shape of a frame nor
+  the rate alone loses the ACK: the flow does, with 8 frames in flight
+  and the host writing as frames are delivered. The host window swept
+  next.
