@@ -741,5 +741,31 @@ hardware):
   121, the shape that lost every ACK at 1040 kbps in v1's flow) lost
   none of 40 at 520 or 1040 kbps. So neither the shape of a frame nor
   the rate alone loses the ACK: the flow does, with 8 frames in flight
-  and the host writing as frames are delivered. The host window swept
-  next.
+  and the host writing as frames are delivered. The host window swept:
+  next entry.
+- 2026-12-05 (bench, v2, lost ACKs against the host window, three
+  passes each; docs/internal/bench/inflight.log):
+  - 520 kbps. 1 frame in flight: 0 and 0 stale (the third pass stalled,
+    see below), 2.56 s = 159 kb/s. 2 in flight: 0, 0, 0, 2.57 s =
+    158 kb/s. 4 in flight: 4, 1, 1, 2.64 s = 154 kb/s. 8 in flight: 26,
+    23, 23 (9%), 3.96 s = 102.5 kb/s.
+  - 1040 kbps. 1 in flight: 0, 3, 0, 1.96 s = 208 kb/s. 8 in flight:
+    4, 6, 2, 2.16 s = 188 kb/s.
+  The ACK loss grows with the host window, and a smaller window is
+  better both ways: fewer lost ACKs and more throughput, because every
+  lost ACK costs a 60 ms wait.
+  Hypothesis, to be measured before any fix: with a window of 8 the
+  host writes into the sender the frame 8 places after each delivered
+  one, which in this set has the same size (the cycle has 8 sizes). When
+  a 512-byte frame is delivered, the radio sends the 13-byte frame that
+  follows it while the sender's loop takes a 512-byte burst from its
+  serial port: HDLC framing, then ARQ tx with the bitwise CRC. If that
+  work overlaps the end of the transmission, pump() runs late, the
+  receiver is re-armed late, and the ACK, which arrives 0.25-0.4 ms
+  after TX_DONE, is missed.
+  One pass with 1 frame in flight stalled at 69 of 255 with nothing
+  left to retransmit on the sender (retries 0, ack_sent 70): either the
+  bench script's window logic waited for a flag it never counted, or
+  the bridge dropped a frame at its output (o_dropped was not recorded
+  in that run). To be checked with a raw capture before it is called
+  either.
