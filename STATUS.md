@@ -683,4 +683,35 @@ hardware):
   host suite passes 69 tests. Two bench-only build flags inject faults
   for the hardware check (TEST-CHECKLIST step 5):
   -DFLR_FAULT_PDU_CRC_EVERY and -DFLR_FAULT_FRAME_CRC_EVERY. Bench
-  results follow in the next entry.
+  results in the next entry.
+- 2026-12-05 (bench, protocol v2 on the T3S3 pair, both boards on the
+  same build; TEST-CHECKLIST step 5; log in
+  docs/internal/bench/v2bench-17e99cd.log):
+  - Gate: PASS at 260, 520 and 1040 kbps (50/50 each way), soaks 255/255
+    each way, sender-alone reboot 20/20 after it in both directions,
+    final gate PASS. Every run content-checked at the host: nothing
+    altered.
+  - Counters, normal build: rx_frame_fail 0 in every run; rx_crc_fail 0
+    in ten passes at 260 kbps and 0 to 1 per pass at 1040 kbps.
+  - Fault injection, both boards each time.
+    -DFLR_FAULT_PDU_CRC_EVERY=40: soaks 255/255 each way, rx_crc_fail 15
+    on each receiver (one in 40 of 607 PDUs), 29 retries, nothing
+    dropped by the ARQ.
+    -DFLR_FAULT_FRAME_CRC_EVERY=16: soaks 255/255 each way, rx_frame_fail
+    16 on each receiver (one frame in 16), 53 retries (about 3.3 per
+    rejected frame), nothing dropped.
+  - Throughput, 255-frame set, 8 in flight. 260 kbps: 4.20 s = 96.7
+    kb/s in one pass; ten passes 3.99 s best, 4.01 s median, 4.05 s
+    worst = 101.3 kb/s, with one retry and one stale fragment in every
+    pass. 520 kbps: 3.94 s = 103.2 kb/s in one pass, 24 stale. 1040
+    kbps: 2.31 s = 175.5 kb/s in one pass; ten passes 2.03 s best, 2.26
+    s median, 2.36 s worst = 179.5 kb/s, 1 to 8 stale. Against the v1
+    firmware about 5% slower at 260 kbps (3.82 s in one pass with the
+    same holds): the price of the extra bytes and fragments.
+  - Latency of one frame sent alone: at 260 kbps 2.5 ms for 8 bytes and
+    34.4 ms for 512; at 1040 kbps 1.3 ms and 16.5 ms.
+  Not explained by this: the stale fragments (a lost ACK costs one) did
+  not follow yesterday's pattern. Today 0.4% of the frames at 260 kbps,
+  9% at 520 in one pass and 2.4% at 1040 (median); yesterday 1040 was
+  the bad rate at 12-15%. An A/B with yesterday's firmware under today's
+  conditions follows.
