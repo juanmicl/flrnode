@@ -834,3 +834,6 @@ hardware):
   bench again); send the terminating packet from the T3S3 sink with
   the IDF register call (to be proven on the bench); or document it
   for hosts and have `flrn test` nudge the board after a long wait.
+- 2026-12-05: every bench run of this date above was agent-run at the
+  owner's request, on the T3S3 pair about 2 m apart, antennas on both
+  boards, TX power at its default.
