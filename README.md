@@ -1,87 +1,103 @@
 # FLRNode
 
-**The encrypted radio link for makers: $12 a node, up to 1 Mbps and 2 km, no license.**
+**A point-to-point 2.4 GHz radio link with guaranteed delivery: an
+interface for Reticulum, or a transparent serial pipe. Maintenance
+project.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/juanmicl/flrnode/ci.yml?style=for-the-badge&label=CI)](https://github.com/juanmicl/flrnode/actions/workflows/ci.yml)
 
 [README en español](README.es.md)
 
-## Why
+## Status
 
-Off-grid options today force a trade-off:
+FLRNode is kept as a working reference and is no longer developed as a
+product. A market study in December 2026 found no gap for it as an
+independent product: WiFi on an ESP32 covers a fast licence-free link
+at a lower price, and LoRa covers range.
 
-| | Range | Bandwidth |
+### Verified on the bench
+
+LilyGO T3S3 pair, about 2 m indoors, 2026-12-04 and 2026-12-05:
+
+- A pair of bridges passes `flrn test` at 260, 520 and 1040 kbps on air.
+- Delivered rate for a 255-frame set, median: 104 kbit/s at 260 kbps,
+  163 kbit/s at 520 kbps, 210 kbit/s at 1040 kbps.
+- A CRC-16 on every L2 PDU and every L3 frame (protocol v2). Frames
+  corrupted on purpose at both ends were rejected and recovered; a
+  255-frame soak each way came out intact.
+- A node that reboots alone resynchronises (20 of 20 frames after the
+  reboot).
+- Tests: 207 native cases, 12 build environments, 69 tests for the
+  host CLI.
+
+### Not verified
+
+- Range beyond 2 m: everything was measured indoors on a bench.
+- The ESP-NOW tier (WEMOS D1 mini, ESP32) on hardware after protocol
+  v2.
+- The ping-pong acceptance: 98.8% round trip on 2026-12-04 against a
+  99% target.
+- A pair mixing protocol v1 and v2.
+- The host installer and `flrn doctor` on a clean machine.
+
+### Known behaviour
+
+A LilyGO T3S3 holds a full 64-byte USB packet until more output
+follows, so a host that waits for one frame before it sends the next
+can wait a few seconds; nothing is lost.
+
+### Encryption
+
+The FLRC link has none of its own. Reticulum encrypts end to end; the
+serial pipe alone is not encrypted. ESP-NOW uses CCMP.
+
+## Hardware
+
+| Board | Status | Notes |
 | --- | --- | --- |
-| LoRa 868/915 | several km 🟢 | 0.3-20 kbps 🔴 |
-| WiFi | 30-100 m 🔴 | 100+ Mbps 🟢 |
+| LilyGO T3S3 with SX1280 (no PA) | Verified on the bench | 23.65 US dollars at LilyGO on 2026-12-05; FLRC at up to 12 dBm |
+| ESP32 DevKit | In the code, not verified on hardware after protocol v2 | wiring in `docs/wiring.md` |
+| WEMOS D1 mini (ESP8266) | In the code, not verified on hardware after protocol v2 | wiring in `docs/wiring.md` |
+| ESP32 with a bare SX1280 module | In the code, not verified on hardware after protocol v2 | wiring in `docs/wiring.md` |
 
-**FLRNode fills the gap in the middle: hundreds of meters to 2 km, at up to 1 Mbps, encrypted, legal in the EU (and anywhere 2.4 GHz ISM is).**
-
-It does this with two transports on one firmware:
-
-- **ESP-NOW tier ($0 extra)**: the ESP32 (or even a $5 ESP8266) already in your drawer. ~100-300 m, millisecond latency.
-- **FLRC tier (one $5 module)**: Semtech SX1280's almost-forgotten *Fast Long Range Communication* mode, FSK with turbo FEC designed for drone racing. 260/520/1040 kbps, 0.5-2 km. Almost nobody uses it. We do.
-
-On top of that link runs [Reticulum](https://github.com/markqvist/Reticulum), a cryptography-first mesh networking stack, so you get end-to-end encrypted messaging, file transfer and more, out of the box, with **zero configuration**.
+Each bridge pairs with one peer; links are point to point.
 
 ## Quick start
 
-Two WEMOS D1 minis, two hosts (or one host + one Raspberry Pi):
+For a LilyGO T3S3 pair.
+
+Clone, and install the host CLI and Reticulum (the installer's
+clean-machine check, TEST-CHECKLIST Gate 3, has not been run):
 
 ```sh
 git clone https://github.com/juanmicl/flrnode && cd flrnode
 sh scripts/install.sh            # installs flrn (host CLI) + rns, runs flrn setup
 ```
 
-Flash both bridges — EACH with the OTHER's MAC as its peer (each boot
-line prints the MAC you need; exact per-board commands in
-`TEST-CHECKLIST.md`):
+Flash both boards with the bridge firmware, one at a time:
 
 ```sh
-pio run -e d1_mini_bridge -t upload
+PLATFORMIO_UPLOAD_FLAGS="--no-stub" \
+    pio run -e t3s3_bridge -t upload --upload-port /dev/serial/by-id/<board-id>
 ```
 
-Then:
+The `/dev/serial/by-id/` path is the only stable name for a board:
+both boards share VID/PID and the `ttyACM*` number swaps between
+re-plugs. `--no-stub` works around an esptool stub handshake that
+fails intermittently on one board. Each board prints a boot line with
+its `sid`; that is how you tell them apart. `flrn scan` lists CH340
+ports only; the T3S3 enumerates as native USB CDC, so pass its ports
+explicitly.
+
+With rnsd stopped:
 
 ```sh
-flrn scan                                   # find bridges: fw, mode, channel, MAC
-flrn stats /dev/ttyUSB0                     # live ARQ counters (--watch to poll)
-flrn config set channel 6 --all-bridges     # apply + persist on both bridges
-flrn test /dev/ttyUSB0 /dev/ttyUSB1         # over-air link test + verdict
-flrn doctor                                 # health checks with fixes
+flrn test /dev/ttyACM0 /dev/ttyACM1     # PASS over FLRC
+flrn test /dev/ttyACM1 /dev/ttyACM0     # PASS the other way too
+flrn test -n 255 /dev/ttyACM0 /dev/ttyACM1     # soak, same verdict
+flrn stats /dev/ttyACM0                 # live ARQ counters
 ```
-
-Requires: a FLRNode bridge on USB (CH340), Python 3.10+, and `rnsd`
-running on each host (`docs/host-setup.md`).
-*(M5: the one-line `curl -sSL flrnode.sh | sh` installer — today, run
-the script from a checkout.)*
-
-## Status
-
-M1 (ESP-NOW transport) and M2 (Reticulum bridge) are closed with
-bench-verified results. M3 (`flrn` CLI, this quick start) is
-code-complete with a headless integration suite; M4 brings the FLRC
-tier and published benchmarks.
-
-Known limitation today: each bridge pairs with one peer — links are
-point-to-point until multi-peer support lands with M4/M5.
-
-## Supported hardware
-
-| Board | Cost | Transports | Notes |
-| --- | --- | --- | --- |
-| WEMOS D1 mini (ESP8266) | ~$5 | ESP-NOW | the cheapest encrypted radio link you can build |
-| Any ESP32 DevKit | ~$7 | ESP-NOW (+LR mode) | best zero-extra-hardware range |
-| LilyGO T3S3 (SX1280) | ~$25 | ESP-NOW + FLRC | all-in-one, OLED, battery |
-| ESP32 + bare SX1280 module | ~$12 | ESP-NOW + FLRC | DIY wiring: SPI + BUSY + DIO1 |
-
-## What you build with it
-
-- 🔐 Off-grid encrypted comms: [Sideband](https://github.com/markqvist/Sideband) / [MeshChat](https://github.com/liamcottle/reticulum-meshchat) / [NomadNet](https://github.com/markqvist/NomadNet) over radio
-- 🔌 Transparent serial pipe: replace a cable across a farm, venue or building
-- 📡 High-speed mesh backbone: link Reticulum nodes that are too close for LoRa's patience and too far for WiFi's legs
-- 🤖 Robot/drone telemetry: FLRC was designed for this. ms latency, FEC, 1 Mbps *(roadmap)*
 
 ## How it works
 
@@ -101,61 +117,82 @@ point-to-point until multi-peer support lands with M4/M5.
 └─────────────────────────────┘
 ```
 
-The core is transport-agnostic: one framing layer, two radio backends, more
-to come.
+The core is transport-agnostic: HDLC framing, fragmentation and
+reassembly, an ARQ layer with CRC-16, and statistics, all behind one
+transport interface. Two transports exist: ESP-NOW and FLRC (SX1280).
+The normative specification is `docs/protocol.md`.
 
-## Benchmarks: measured, not marketing
+## Reuse the link layer
 
-We will publish real numbers from real hardware, for every rate and
-distance, in `docs/benchmarks.md` as the hardware milestones complete.
-No simulated numbers, ever.
+- The link layer lives in `firmware/src/core/`; the transport
+  interface is `firmware/src/core/transport.h`.
+- The specification, with its conformance matrix, is
+  `docs/protocol.md`.
+- The tests run exactly as CI runs them:
 
-## Radio & legal compliance
+```sh
+cd firmware
+pio test -e native
+pio test -e native_flrc
+pio run
 
-- 2.4 GHz ISM band (2400-2483.5 MHz), **≤ 20 dBm EIRP including antenna**
-  per ETSI EN 300 328
-- Listen-before-talk CSMA always on (adaptive equipment)
-- Firmware refuses configurations that would exceed EIRP limits
-- Default channel 2440 MHz (clear of busy WiFi edges)
-- Full compliance notes will live in `docs/compliance.md`
+cd ../host/flrn
+pip install -e ".[test]"
+python -m pytest -q
+```
 
-**FLRNode is legal to operate without a license across the EU and in any
-region with a 2.4 GHz ISM band.** Always check your local rules.
+## Radio and legal compliance
 
-## Roadmap
+- Band 2400-2483.5 MHz.
+- Maximum 20 dBm EIRP including antenna gain, per ETSI EN 300 328.
+- Listen before talk is always on.
+- Default frequency 2440 MHz.
+- Transmit power on the SX1280: 12 dBm by default, which is also the
+  firmware's ceiling (the chip can do 13 dBm).
+- A higher configured power is clamped down to the ceiling, never
+  rejected.
 
-- [x] M1: ESP-NOW transport, two-node link
-- [x] M2: Reticulum integration (Sideband/MeshChat work)
-- [ ] M3: `flrn` CLI + one-line host installer
-- [ ] M4: FLRC transport (SX1280) + published benchmarks
-- [ ] M5: Web flasher + v1.0 launch
-- [ ] Meshtastic 2.4 GHz interop bridge
-- [ ] ESP8266 mini-node preset ($5 end-to-end)
+The defaults are chosen to stay inside ETSI EN 300 328. Check your
+local rules before transmitting.
 
-## Comparison
+## Measured numbers
 
-| | FLRNode | Meshtastic | RNode |
-| --- | --- | --- | --- |
-| Bandwidth | **260k-1 Mbps** | 0.3-20 kbps | 0.3-50 kbps |
-| Range (typ.) | 0.1-2 km | 1-10 km | 1-10 km |
-| E2E encryption | ✅ (Reticulum) | app-level | ✅ |
-| Mesh | ✅ multi-hop | ✅ | ✅ |
-| Cheapest node | **$5** | $20 | $30 |
-| Works with | Reticulum apps | Meshtastic apps | Reticulum apps |
+| Air rate | Delivered rate (median, 255-frame set) |
+| --- | --- |
+| 260 kbit/s | 104 kbit/s |
+| 520 kbit/s | 163 kbit/s |
+| 1040 kbit/s | 210 kbit/s |
 
-*We're friends with all of these. Meshtastic and RNode are your pick for
-maximum range; FLRNode is your pick when you need megabits.*
+Conditions: `flrn test` with 255 frames (50780 bytes) and 8 frames in
+flight; two LilyGO T3S3 boards about 2 m apart indoors, antennas on both
+boards, TX power at its default, protocol v2 firmware. Measured on
+2026-12-05.
+
+No simulated numbers. Every dated run is in `STATUS.md`.
+
+## What is left
+
+For whoever picks the project up:
+
+- The range walk test at 260 and 1040 kbps (TEST-CHECKLIST step 4).
+- The ESP-NOW tier on hardware.
+- The ping-pong acceptance.
+- The benchmark matrix: `docs/benchmarks.md` was never written.
+- The host installer and `flrn doctor` gates.
+- A newer Arduino core (4.x), which may end the held USB packet.
+- Multi-peer support.
+- The web flasher, never started.
+
+Milestones: M1 and M2 closed; M3 to M5 not reached and not planned.
 
 ## Contributing
 
-Issues, PRs, board definitions, benchmarks and translations welcome.
+Issues and corrections are welcome. There is no roadmap.
 
 ## Credits
 
 - [Mark Qvist](https://github.com/markqvist): Reticulum, LXMF, RNode
-  (the reason any of this works)
 - [jgromes](https://github.com/jgromes/RadioLib): RadioLib
-- The Meshtastic community, for proving 2.4 GHz mesh is wanted
 
 ## License
 
