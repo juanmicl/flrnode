@@ -33,7 +33,7 @@ the gate results are pasted.
 
 1. `flrn scan` — BOTH bridges listed, fw `m3`, mode `bridge`,
    channel 1, correct MACs.
-2. `flrn stats /dev/ttyUSB0` — the 14-key table prints (all counters
+2. `flrn stats /dev/ttyUSB0` — the 20-key table prints (all counters
    visible).
 3. `flrn config set stats_period 2 --all-bridges` — reply carries
    `"effective":2` on both ports; NO reset drop (immediate effect).
@@ -113,7 +113,7 @@ closes only on pasted numbers). Time: ~30 min plus the walk.
 
 Hardware: 2x LILYGO T3S3 "SX1280 2.4G **Without PA**" [H594] + a
 2.4 GHz antenna on BOTH boards before any transmit (wiring.md).
-Host: `pipx install --force host/flrn` first (the 18-key stats table
+Host: `pipx install --force host/flrn` first (the 20-key stats table
 and rate/freq config are new).
 
 CDC note: the T3S3 enumerates as native USB CDC (`/dev/ttyACM*`,
@@ -189,7 +189,8 @@ once (then never again). `"warn":"sync word repaired"` is unexpected
 
 Then, with rnsd stopped (M3 gate 2 rules):
 
-    flrn stats /dev/ttyACM0        # 18-key table: o_dropped,
+    flrn stats /dev/ttyACM0        # 20-key table: rx_crc_fail,
+                                   # rx_frame_fail, o_dropped,
                                    # lbt_giveup, airtime_ms, rssi
     flrn test /dev/ttyACM0 /dev/ttyACM1     # PASS over FLRC
     flrn test /dev/ttyACM1 /dev/ttyACM0     # PASS the other way too
@@ -216,7 +217,7 @@ board manually):
     flrn config set rate 260 --port /dev/ttyACM0 --force
     flrn config set rate 260 --port /dev/ttyACM1 --force
 
-Paste: both boot lines, the 18-key stats table, both flrn test
+Paste: both boot lines, the 20-key stats table, both flrn test
 verdicts, and `lbt_giveup` after a busy-room run (any nonzero value
 is FINE — it means LBT saw a busy channel and protected the frame).
 
@@ -227,6 +228,51 @@ Record `rssi` from `flrn stats` and one `flrn test -n 50` verdict at
 each distance. Expectation: RSSI decreases monotonically-ish, no loss
 cliff (a working link at 50 m @ 260 kbps is enough to green-light the
 Part 3 matrix; anomalies shape Part 2 instead).
+
+## Step 5: protocol v2 CRC check (both boards on the v2 build)
+
+The CRC of protocol.md sections 4 and 5.4 must be proven on hardware.
+A v1 and a v2 node never talk: flash BOTH boards with the v2 build
+before measuring (mixed-pair signature — the v2 side counts
+`rx_crc_fail` while `rx_frags` stays 0). Flash one board at a time, by
+the `/dev/serial/by-id/...` path, with the build flag in the SAME
+command as the upload (a separate `-t upload` rebuilds without it):
+
+    PLATFORMIO_BUILD_FLAGS='<flags below>' \
+        PLATFORMIO_UPLOAD_FLAGS="--no-stub" \
+        pio run -e t3s3_bridge -t upload \
+        --upload-port /dev/serial/by-id/<board-id>
+
+(a) Normal build (no extra flag) on both boards. With rnsd stopped:
+
+    flrn test <A> <B>                        # PASS
+    flrn test -n 255 <A> <B>                 # 255/255, every frame intact
+    flrn test -n 255 <B> <A>                 # 255/255 the other way
+    flrn stats <A>; flrn stats <B>           # rx_frame_fail 0 on both
+
+(b) PDU-CRC fault injection: build the flag below on BOTH boards. The
+    sender corrupts one payload byte of every 40th PDU it puts on air.
+
+    PLATFORMIO_BUILD_FLAGS="-DFLR_FAULT_PDU_CRC_EVERY=40"
+
+    Soak as in (a): every frame intact at the host, and `rx_crc_fail`
+    above 0 on the receiver of each direction (the corrupted PDUs are
+    dropped at decode and recovered by the ARQ).
+
+(c) Frame-CRC fault injection: `-DFLR_FAULT_FRAME_CRC_EVERY=16` on BOTH
+    boards. The receiver flips one byte of every 16th frame it
+    completes. Soak as in (a): every frame intact at the host, and
+    `rx_frame_fail` above 0 on the receiver (rejected at verification,
+    fragments re-asked, delivered on the retry).
+
+(d) Sender-alone reboot (the step 3 procedure) once more on the normal
+    build: 20/20 after the reboot in both directions, nothing altered
+    at the host.
+
+Paste into STATUS.md under today's date: the verdicts of each direction
+for (a)-(c), the receiver stats lines (`rx_crc_fail`, `rx_frame_fail`)
+for each, and the (d) before/after counts. Reflash the normal build
+afterwards (fault builds are bench-only).
 
 ## Troubleshooting (M4)
 
@@ -292,6 +338,6 @@ Part 3 matrix; anomalies shape Part 2 instead).
 ## Verdict rule (M4 Part 1)
 
 M4 Part 1 bring-up passes with steps 0-2 PASS minimum (the owner tags
-v0.5.0 there); steps 3-4 recorded. Part 2 (fast-path) and Part 3
+v0.5.0 there); steps 3-5 recorded. Part 2 (fast-path) and Part 3
 (benchmark matrix) are planned only after these numbers exist in
 STATUS.md.

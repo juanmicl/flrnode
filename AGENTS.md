@@ -71,15 +71,22 @@ flrnode/
   CRC here; integrity is RNS's end-to-end, reliability is the ARQ
   layer). One L3 frame is 0-512 B, and a bridge must take a full frame
   written in one serial burst (ESP32: size the driver RX buffer, 2048 B).
-  The L2 PDU carries no CRC either, so a frame altered inside the link
-  reaches the host as delivered (seen once, 2026-12-05: 8 bytes of a
-  246-byte frame, 1040 kbps, an experimental build under heavy loss).
-  An L2 integrity check is an open decision (a protocol.md change).
+  Protocol v2 (owner-approved 2026-12-05, after 8 bytes of a 246-byte
+  frame reached the host altered at 1040 kbps): every L2 PDU and every
+  frame on the air carry a CRC-16, so a frame altered inside the link is
+  rejected (`rx_crc_fail` at decode, `rx_frame_fail` at reassembly) and
+  recovered by the ARQ. Documented residual: the substitution of a whole
+  valid leftover frame for another cannot be caught by any CRC. The
+  serial framing itself still carries no FCS (RNS format).
 - **MTU chain**: RNS default MTU 500 B → firmware fragments frames >
-  transport MTU. ESP-NOW MTU = 250 B; FLRC MTU = 127 B. Reassembly +
-  dedup on RX. A transport may declare a minimum frame length
-  (`minFrameLen()`; FLRC 6 B): L2 pads or reshapes its PDUs below it,
-  never the transport (protocol.md sections 4-6). A slow half-duplex
+  transport MTU. ESP-NOW MTU = 250 B; FLRC MTU = 127 B; per-fragment
+  payload budget = MTU − 6 (244 / 121: every PDU carries a 2-byte CRC-16
+  and every frame a 2-byte trailer). Reassembly + dedup on RX. A
+  transport may declare a minimum frame length (`minFrameLen()`; FLRC
+  6 B): protocol v2 removed the L2 padding and reshape — every PDU is
+  6 B or more by construction (ACK and empty NAK exactly 6, smallest
+  DATA 7); only the transport's own refusal of shorter frames remains
+  (protocol.md sections 4-6). A slow half-duplex
   transport also declares how many frames may be in transit and how
   long the peer is deaf after transmitting (`maxInFlight()`,
   `peerTurnaroundMs()`; FLRC: 1 frame, 1 ms). The ARQ honours both:
@@ -87,7 +94,8 @@ flrnode/
   hold more than it can put on air within T_retry.
 - **Fragmentation & ARQ**: `docs/protocol.md` is the normative spec (PDU
   format, window/ACK/NAK state machine, constants, conformance matrix
-  P-01..P-32, with P-19 split into a and b). Implement from that spec
+  P-01..P-38, with P-19 split into a and b and P-22 withdrawn in v2).
+  Implement from that spec
   only; do not re-derive formats here. The native suites reference the
   matrix IDs; HDLC golden vectors live in
   firmware/test/test_hdlc_golden/golden/.
@@ -139,7 +147,8 @@ protocol.md section 7.2 has the details):
   every RX re-arm, or frames longer than the last TX are announced but
   never stored.
 - Payloads shorter than 6 bytes are never stored (hence
-  `kFlrcMinFrame`; the base ACK is 4 bytes).
+  `kFlrcMinFrame`; the ACK is 6 bytes in protocol v2, which is why no
+  padding is needed any more).
 - The far end is deaf for 1.2-1.5 ms after each frame (it reads the
   packet and re-arms RX in loop context) and for 0.65 ms right after it
   transmits an ACK or NAK (profiler build, 2026-12-04; each RadioLib

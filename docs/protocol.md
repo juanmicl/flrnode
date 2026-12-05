@@ -1,8 +1,11 @@
-# FLRNode Protocol Specification (v1)
+# FLRNode Protocol Specification (v2)
 
 Status: DRAFT (authoritative for implementation)
 Language: RFC 2119 (MUST/SHOULD/MAY). Reserved bits MUST be sent as 0 and
-MUST be ignored on receive. Forward-compatible by version field.
+MUST be ignored on receive. Version: a receiver accepts ONLY its own
+version. There is no dual path and no compatibility mode: a v1 node and
+a v2 node never talk, and never corrupt each other either; both ends are
+flashed together (mixed-pair signature, §4).
 
 This document is self-contained. Implement from this spec only.
 
@@ -24,8 +27,10 @@ This document is self-contained. Implement from this spec only.
 
 Threat model: confidentiality/authenticity are provided by upper layers
 (Reticulum E2E crypto; ESP-NOW CCMP at L1). This protocol provides
-delivery reliability only (serial framing carries NO integrity check —
-RNS frames are self-protecting end-to-end). Do NOT add crypto here.
+delivery reliability and link integrity: every L2 PDU and every frame
+carries a CRC-16 (§4, §5.4). The serial framing itself still carries NO
+integrity check — RNS frames are self-protecting end-to-end. Do NOT add
+crypto here.
 
 ---
 
@@ -40,8 +45,9 @@ SerialInterface.py, HDLC class). A frame carries a raw payload:
 |---------|---------------------------------------------|
 | 0-512 B | RNS frame, RNS fragment, or CTRL JSON (§8)  |
 
-There is NO inner type byte and NO FCS. Integrity is RNS's own
-(end-to-end); link reliability is the ARQ layer (§3-§6).
+There is NO inner type byte and NO FCS (corruption a serial link inserts
+stays undetectable here — rule 5). Integrity on the radio link is the
+L2 CRC-16 (§4) plus the ARQ (§3-§6); end-to-end integrity is RNS's own.
 
 ### 2.1 Framing rules
 
@@ -86,17 +92,20 @@ parser. The wire format is byte-for-byte RNS's from this amendment on.
 
 ## 3. L2: addressing & peer keys
 
-L2 delivers `(peer_key, L3 frame)` upward and accepts `(peer_key|null, frame)`.
+L2 delivers `(peer_key, L3 frame)` upward and accepts `(peer_key|null, frame)`
+— the target design. Today's L2 serves one peer per node and carries no
+key (limitation at the end of this section).
 
 - **ESP-NOW**: peer_key = 6-byte MAC from the radio header. Broadcast MAC
   (FF:…:FF) is legal for CTRL announcements only; DATA via broadcast SHOULD
   be avoided (no ACK possible).
-- **FLRC**: radio has no addressing. Every L2 PDU begins with a 2-byte
-  SENDER_ID (config value, random at first boot, persisted). peer_key =
-  those 2 bytes. SENDER_ID 0x0000 and 0xFFFF are reserved (0=unset,
-  FFFF=broadcast). SENDER_ID is not covered by any checksum at L2: it lives
-  inside the L2 PDU (§4), so it is protected by delivery, not by a
-  separate checksum.
+- **FLRC**: radio has no addressing, and the L2 PDU carries none (§4:
+  no sender identity on air). `sender_id` is a config value (random at
+  first boot, persisted) reported on the boot line (`sid`) and by CTRL
+  `get`: it tells a board's owner which board is which; it is not
+  transmitted. In the target design it would ride in the PDU as the
+  peer_key, under the PDU CRC-16, with 0x0000 (unset) and 0xFFFF
+  (broadcast) reserved; until then peer_key = the one configured peer.
 
 Peers are learned implicitly. Peer table: 8 entries max, LRU eviction.
 
@@ -109,19 +118,33 @@ support (M4/M5). Until then a FLRNode link is point-to-point.
 
 ## 4. L2: PDU format
 
-All multi-byte fields big-endian unless stated. One PDU per L1 transmission.
+All multi-byte fields big-endian unless stated. One PDU per L1
+transmission. Every PDU = `[4-byte header][payload][CRC-16]` — DATA-FRAG,
+ACK, NAK and CTRL alike:
 
 ```
 Offset  Size  Field
 0       1     B0 = [ver:2][ftype:2][flags:4]
 1       2     SEQ        (frame sequence number, per sender)
 3       1     B3 = [frag_idx:4][frag_cnt:4]
-4       …     PAYLOAD    (0…MTU-4 bytes)
+4       n     PAYLOAD    (0…MTU-6 bytes)
+4+n     2     CRC-16 big-endian over header + payload (see below)
 ```
 
-- `ver` = 1. Receiver MUST silently drop other versions (`ver_drop++`).
+- CRC-16 = CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection,
+  xorout 0 (check value of "123456789" = 0x29B1), computed bitwise in
+  `l2Crc16`. The sender computes the same CRC over the whole L3 frame
+  (L bytes, 1 ≤ L ≤ 512) and appends it big-endian; the WIRE frame of
+  L+2 bytes is what gets fragmented (§6). L3_MAX stays 512 (the limit
+  of what the host may hand over).
+- `ver` = 2. Receiver MUST drop every PDU with `ver` != 2 (`ver_drop++`).
+  There is no dual path: a v1 node and a v2 node never talk, and never
+  corrupt each other either; both ends are flashed together. Mixed-pair
+  signature: the v2 side counts `rx_crc_fail` while `rx_frags` stays 0
+  (a v1 PDU of 6 B or more fails the CRC before its version is read);
+  the v1 side receives nothing it accepts.
 - `ftype`:
-  - 0 DATA-FRAG: payload = fragment of an L3 frame
+  - 0 DATA-FRAG: payload = fragment of a wire L3 frame (frame + trailer)
   - 1 ACK: see §5.2
   - 2 NAK: see §5.3
   - 3 CTRL: payload = 1 JSON line (mesh-wide config/status, no `\n` on air)
@@ -131,16 +154,21 @@ Offset  Size  Field
   Sequence 0 is never used (sentinel, §5.4).
 - `frag_idx`: 0…14; `frag_cnt`: 1…15 (frag_cnt==0 invalid → drop).
   frag_idx MUST be < frag_cnt. All fragments of one SEQ carry the same
-  frag_cnt. Last fragment may be short; others MUST be exactly MTU-4
-  (one exception: rule 6 of §6).
+  frag_cnt. Last fragment may be short; others MUST be exactly MTU-6.
 
-MTU per transport (payload budget = MTU − 4 B header):
-ESP-NOW: MTU 250 → 246 B/frag. FLRC: MTU 127 → 123 B/frag.
+Decode order (strict): PDU shorter than 6 B → drop; CRC mismatch → drop
+and `rx_crc_fail++`; then the structural checks (ver, frag_idx/frag_cnt,
+SEQ, ACK exactly 6 bytes, NAK payload a multiple of 3 up to 4 entries).
 
-Max reassembled L3 frame = **512 B** ⇒ max fragments actually used:
-⌈512/246⌉ = 3 (ESP-NOW), ⌈512/123⌉ = 5 (FLRC). Both < 15 (headroom for
-future bigger MTUs). Senders MUST reject L3 frames > 512 B (`tx_too_big++`,
-CTRL event `frame_dropped`).
+MTU per transport (per-fragment payload budget = MTU − 6: 4 B header +
+2 B CRC):
+ESP-NOW: MTU 250 → 244 B/frag. FLRC: MTU 127 → 121 B/frag.
+
+Max reassembled L3 frame = **512 B** (wire frame 514 B with trailer) ⇒
+max fragments actually used: ⌈514/244⌉ = 3 (ESP-NOW), ⌈514/121⌉ = 5
+(FLRC). Both < 15 (headroom for future bigger MTUs). Senders MUST reject
+L3 frames > 512 B (`tx_too_big++`, CTRL event `frame_dropped`). For
+RNS-sized frames about 2.3% more bytes go on air than in v1.
 
 ---
 
@@ -200,8 +228,9 @@ PENDING is left in the same call unless the transport paces the sender
 B0 = ver|1|0000
 SEQ = cumulative ACK value N ("every frame ≤ N fully delivered")
 B3 = 8-bit reassembly bitmap (the full byte; see semantics below)
-PAYLOAD: none
+CRC-16 over B0…B3, big-endian
 ```
+Total: 6 B. PAYLOAD: none.
 
 Bitmap semantics: bit (7−i) of B3 = 1 ⇒ frame N+1+i (i=0…7) is **fully
 reassembled** at receiver. 0 = not yet / unknown. Cumulative ACK N advances
@@ -211,13 +240,12 @@ contiguous 1-bit.
 Receiver sends ACK when: a frame completes reassembly, upon receiving a
 duplicate fragment (idempotent re-ACK), or upon a RETRY-marked stale or
 overflow fragment (resync re-ACK, §5.4). No delayed-ACK, no piggybacking
-in v1.
+in v2.
 
-Padded form (transports with a minimum frame length, §7.2): where L1
-cannot deliver a 4-byte frame the ACK is sent as `B0 SEQ B3 00 00` (6 B,
-`L2_PADDED_LEN`). Receivers MUST accept both forms as the same PDU; the
-two trailing bytes MUST be zero, anything else is malformed and dropped
-like any other PDU.
+Withdrawn in v2: the padded form. The ACK is 6 B by construction
+(4 B header + 2 B CRC), which meets every transport minimum in the tree
+(FLRC 6 B, §7.2); no other ACK shape exists, and an ACK that is not
+exactly 6 B is malformed and dropped (§4 decode order).
 
 ### 5.3 NAK PDU (ftype=2)
 
@@ -240,18 +268,34 @@ Sender responds by retransmitting listed fragments (bypassing timers,
 respecting RETRY flag): at once, or once the peer's turnaround has
 elapsed on a paced transport (§5.1).
 
-The empty NAK (no entries, sent on window overflow, §5.4) has the same
-padded form on minimum-frame-length transports: `B0 00 00 00 00 00`,
-accepted on equal terms with the 4-byte form, non-zero trailing bytes
-malformed. A NAK with entries (7/10/13/16 B) is never padded.
+Sizes in v2: empty NAK (no entries, sent on window overflow, §5.4) = 6 B;
+a NAK with k entries = 6 + 3k B (9/12/15/18, k ≤ 4). No padded forms
+exist; a NAK whose payload is not a multiple of 3 up to 4 entries is
+malformed and dropped (§4 decode order).
 
 ### 5.4 Receiver state (per peer)
 
 - `rcv_cum`: highest contiguous fully-delivered SEQ.
 - 8 slots for SEQ = rcv_cum+1 … rcv_cum+8, each: `frag_recv[15]` bitmask
   - `frag_cnt` + partial payload buffer.
-- Delivery: when a slot completes (all bits set), the L3 frame is passed
-  up, `rcv_cum` advances past all contiguous complete slots.
+- Delivery and verification (v2): when the LAST missing fragment of a
+  slot lands, the receiver verifies the frame trailer BEFORE anything
+  reports the frame: a `Verify` callback (registered separately from
+  `Deliver`) compares the last two bytes of the assembled wire frame
+  with `l2Crc16` over the preceding ones (§4). On failure
+  (`FragRx::CRC_FAIL`): nothing is delivered, the frame never appears in
+  the ACK bitmap (also when it completed out of order), the receiver's
+  baseline is not set if it was the first frame, `rx_frame_fail++`, and
+  the slot's fragment state is cleared so every fragment must be
+  received again. No new ARQ state: the cleared slot is an ordinary
+  partial slot — the existing gap NAK (lower indices, on arrival) and
+  the aged NAK after `T_NAK_AGE` = 25 ms (full mask) bring the fragments
+  back, and the sender's ladder (60 ms doubling, cap 500 ms, 5 retries)
+  is the backstop (§5.1). A frame that keeps failing is dropped by the
+  sender after its retries, exactly as a frame that keeps getting lost;
+  the receiver's slot GC and GC-advance move past it (§6). On success
+  the trailer is stripped: the host receives exactly L bytes, and
+  `rcv_cum` advances past all contiguous complete-and-verified slots.
 - **Dedup is purely positional**: SEQ ≤ rcv_cum → stale, drop silently
   (`stale++`; unless RETRY — the §5.4 resync re-ACKs it, still counted).
   Duplicate fragment within a slot → merge idempotently
@@ -330,7 +374,8 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
       old fragment 0 plus its own fragments 1 and 2). Typical traffic:
       a young link — the receiver has delivered only a handful of
       frames since its boot — where the sender reboots alone with
-      partial frames in flight. No counter moves.
+      partial frames in flight. Nothing counted under v1; in v2 such a
+      merged frame fails the trailer check instead (`rx_frame_fail++`).
     - Wrap-band tail: after a wrap-band resync the fresh frames beyond
       the receiver's window edge are held unstarted; they deliver only
       after the cum advances, which at the wrap edge waits for the
@@ -339,24 +384,36 @@ malformed. A NAK with entries (7/10/13/16 B) is never padded.
       rebooted sender before its first RETRY triggers the foreign-ACK
       resync without the receiver ever seeing a far-behind fragment —
       the slot wipe never runs, with the same merge exposure as above.
+    - Whole-frame substitution (v2 residual): a complete leftover frame
+      standing in for another carries a valid trailer and is delivered —
+      no CRC can catch it. The partial-merge case above IS caught by v2:
+      mixed fragments of two frames fail the delivery verification
+      (`rx_frame_fail++`) instead of reaching the host altered.
   - The slot wipe ALWAYS fires for an OVERFLOW + RETRY fragment (a live
     sender is never ahead of the window), and for a STALE + RETRY
     fragment from W behind `rcv_cum` on.
 
 ### 5.5 Flow & error accounting (mandatory counters)
 
-The normative counter set is the 14-key stats schema of §8
-(`rx_crc_fail` from the pre-amendment draft was removed with the FCS:
-no integrity check exists at this layer). Airtime (ms) counted at L1.
+The normative counter set is the 20-key stats schema of §8. Protocol v2
+reinstates a link integrity check: `rx_crc_fail` counts PDUs dropped at
+decode for a bad CRC (air, driver or buffer corruption); `rx_frame_fail`
+counts complete frames rejected at trailer verification (§5.4 — it
+should stay 0; a non-zero value means a protocol or memory fault).
+Airtime (ms) counted at L1.
 
 ---
 
 ## 6. Fragmentation rules
 
-1. L3 frame of length L → `frag_cnt = ⌈L / (MTU−4)⌉`, 1…15.
-2. Fragment i payload = bytes [i·(MTU−4), min((i+1)·(MTU−4), L)).
+1. L3 frame of length L (1 ≤ L ≤ 512): the sender appends the CRC-16
+   trailer (§4) and fragments the WIRE frame of W = L+2 bytes:
+   `frag_cnt = ⌈W / (MTU−6)⌉`, 1…15.
+2. Fragment i payload = wire-frame bytes
+   [i·(MTU−6), min((i+1)·(MTU−6), W)).
 3. Fragments are transmitted back-to-back (burst), idx ascending.
-4. Reassembly delivers ONLY on completeness (no partial delivery).
+4. Reassembly delivers ONLY on completeness AND a verified trailer
+   (§5.4; no partial delivery).
 5. If any fragment of a slot is older than `T_slot_gc = 5 s`, the slot is
    discarded (`slot_gc++`). The timer protects receiver memory only;
    correctness comes from sender retries + NAK. GC-advance (amendment):
@@ -368,24 +425,18 @@ no integrity check exists at this layer). Airtime (ms) counted at L1.
    the skip; only aged partial slots are discarded.
    This bounds head-of-line stalls caused by sender-DROPPED frames: a
    permanent gap cannot wedge the window beyond T_slot_gc.
-6. Minimum frame length (FLRC, §7.2). Where L1 cannot deliver a PDU
-   shorter than MIN_FRAME (6 B), two L3 shapes would put an undeliverable
-   PDU on air. Both are handled by the sender; the receiver needs no
-   change.
-   - **Single fragment below MIN_FRAME** (4 + L < MIN_FRAME; on FLRC a
-     1-byte L3 frame): it cannot be split further, so the sender MUST
-     reject it like an oversize frame (`tx_too_big++`).
-   - **1-byte last fragment** (L mod (MTU-4) = 1, a 5-byte PDU): for that
-     frame only, the payload budget of rules 1-2 is one byte smaller, so
-     every non-last fragment carries MTU-5 bytes. FLRC (MTU 127):
-     124 = 122 + 2, 247 = 122 + 122 + 3, 370 = 122 + 122 + 122 + 4,
-     493 = 122 + 122 + 122 + 122 + 5. Retransmissions reuse the same
-     budget, so the reassembler keeps learning the fragment size from
-     any non-last fragment (§5.4).
-   Transports without a minimum (ESP-NOW) keep rules 1-2 unchanged.
+6. Withdrawn in v2: the minimum-frame rules (the single-fragment reject
+   below MIN_FRAME and the one-byte-smaller budget for a 1-byte last
+   fragment). With the trailer every PDU is 6 B or more by construction:
+   ACK and empty NAK are exactly 6 B and the smallest DATA PDU is 7 B —
+   against FLRC's 6-byte minimum on every transport in the tree (§7.2).
+   The transport's own refusal of frames shorter than its minimum stays;
+   the reassembler still learns the fragment size from any non-last
+   fragment (§5.4).
 
-Memory budget (per peer): 8 slots × (15/15 used worst case 512 B + 32 B
-meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
+Memory budget (per peer): 8 slots × (15/15 used worst case 514 B wire
+frame + 32 B meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in
+code comments.
 
 ---
 
@@ -411,8 +462,9 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   FEC on (CR 3/4, passed explicitly: the generic struct default is
   invalid on SX1280). Preamble 32 bits (16 lost about 1% of the packets
   at a freshly re-armed receiver, bench 2026-11-24), shaping 0.5, radio
-  CRC 3 B (link reliability is the ARQ's, section 5: the serial framing
-  carries no FCS, section 2).
+  CRC 3 B (the chip-level check stays; payload integrity on the link is
+  the L2 CRC-16, section 4, and recovery is the ARQ's, section 5; the
+  serial framing itself carries no FCS, section 2).
 - Sync word: exactly 4 bytes (RadioLib rejects other lengths); default
   `14 24 C5 A9`. The datasheet §16.4 PER trap is validated at init:
   MSB pair `0x8C38`/`0x630E` → MSB bytes swapped; LSB pair ≤ `0x3EFF`
@@ -446,10 +498,10 @@ meta) ≈ 4.4 KB. Acceptable on ESP8266. Document actuals in code comments.
   raises RX_DONE with the right length for an FLRC payload shorter than
   6 bytes (one FLRC block) but never writes it into the data buffer, so
   such frames are lost silently. The transport reports it
-  (`minFrameLen()` = 6) and `send()` refuses shorter frames; L2 pads
-  the ACK and the empty NAK to 6 B (§5.2, §5.3) and reshapes
-  fragmentation (§6). ESP-NOW reports no minimum and its on-air bytes
-  are unchanged.
+  (`minFrameLen()` = 6) and `send()` refuses shorter frames. Protocol v2
+  needs no L2 help: the ACK and the empty NAK are 6 B and the smallest
+  DATA PDU is 7 B by construction (§4, §6) — the v1 padding and the
+  fragmentation reshape are withdrawn. ESP-NOW reports no minimum.
 - RX length restore: every RX re-arm sets variable length 127 first.
   TX staging writes the sent length into the chip's packet-length
   field and nothing restores it by itself, so after a TX of L bytes no
@@ -556,11 +608,15 @@ never echoing the key). Valid keys and their semantics:
   key transits local USB serial in plaintext; physical port access
   equals key access.
 
-The `stats` reply carries the full 18-key schema (M4 v2) — the
+The `stats` reply carries the full 20-key schema (protocol v2) — the
 normative key list, inside `{"stats":{…}}`, in firmware emit order:
 `tx_frames tx_frags tx_retries tx_dropped tx_too_big tx_window_overflow
 meta_conflict rx_frags rx_delivered rx_dups rx_stale rx_window_overflow
-nak_sent ack_sent o_dropped lbt_giveup airtime_ms rssi`. `o_dropped`
+rx_crc_fail rx_frame_fail nak_sent ack_sent o_dropped lbt_giveup
+airtime_ms rssi`. `rx_crc_fail` counts PDUs whose CRC failed at decode
+(air, driver or buffer corruption); `rx_frame_fail` counts complete
+frames rejected at trailer verification (§5.4 — it should stay 0; a
+non-zero value means a protocol or memory fault). `o_dropped`
 counts bytes dropped at the serial output ring (host not draining);
 `lbt_giveup`/`airtime_ms` are FLRC-tier counters; `rssi` is the last
 delivered frame's RSSI in dBm, or `null` on tiers that report none
@@ -588,7 +644,7 @@ test/test_hdlc_golden/golden/)
 |-----|-------------------------------------------------------|-------------|
 | P-01| HDLC roundtrip, empty DATA payload                    | byte-exact vs golden |
 | P-02| Stuffing: payload `7E 7D 11 22`                        | wire `7E 7D 5E 7D 5D 11 22 7E` (byte-exact vs golden) |
-| P-03| Corruption (any bit flip in payload)                   | NOT detectable at L3 (no FCS — RNS format); frame delivered as-is; RNS E2E integrity is the catcher |
+| P-03| Corruption on the serial wire (bit flip in a frame)    | NOT detectable at L3 (HDLC has no FCS — RNS format); frame delivered as-is; RNS E2E integrity is the catcher. Corruption inside the radio link IS caught (P-34) |
 | P-04| Single-fragment frame, happy path                      | delivered, ACK advances |
 | P-05| 5-fragment frame, reverse order                        | delivered via NAK + reorder |
 | P-06| Duplicate fragment                                     | idempotent, re-ACK, `rx_dups++` |
@@ -600,25 +656,31 @@ test/test_hdlc_golden/golden/)
 | P-12| Two peers interleaved                                 | independent slots/counters |
 | P-13| frag_cnt mismatch across same SEQ                     | newer cnt wins, re-fragment state reset, `meta_conflict++` |
 | P-14| L3 frame > 512 B                                      | rejected, `tx_too_big++` |
-| P-15| ver=2 PDU                                             | silent drop, `ver_drop++` |
+| P-15| ver=1 PDU (v1 peer) at a v2 receiver                  | dropped: its CRC fails before the version is read, `rx_crc_fail++`, `rx_frags` stays 0; a v1/v2 pair never talks (§4) |
 | P-16| LBT busy 8× / TX-FIFO full                            | LBT: head stays queued, no retry consumed; refused send (FIFO full) → ARQ ladder recovers |
 | P-17| 1000 frames @10 fps soak                              | 0 loss (cabled), mem stable |
 | P-18| CTRL roundtrip all cmds                                | schema-conformant replies |
 | P-19a| Receiver reset mid-burst | resync ≤ 1 frame loss (baselines on the first completion, §5.4) |
 | P-19b| Sender reset mid-burst (alone) | foreign-ACK resync: re-ACK on RETRY, sender re-keys, delivered without resetting the receiver (§5.4 residuals) |
 | P-20| 2 h soak with stats_period 5 s                        | no drift/leak (heap delta < 512 B) |
-| P-21| ACK / empty NAK on a transport with MIN_FRAME 6 B       | sent as the 6-byte padded form (zero tail); both forms accepted; non-zero trailing bytes dropped |
-| P-22| L3 lengths 124/247/370/493 B on FLRC (MTU 127)          | budget 122 B for that frame, every PDU ≥ 6 B, delivered byte-exact (also after a lost tail) |
-| P-23| 1-byte L3 frame on a transport with MIN_FRAME 6 B       | rejected, `tx_too_big++`; delivered where there is no minimum |
+| P-21| ACK / empty NAK on a transport with MIN_FRAME 6 B       | both are exactly 6 B on the wire (4 B header + 2 B CRC); no padded forms exist; any other length is malformed and dropped (§4) |
+| P-22| WITHDRAWN in v2 (was: 1-byte-last-fragment reshape, L3 124/247/370/493 B on FLRC) | no minimum-frame rules left in L2 (§6 rule 6); see P-23, P-38. ID kept, not renumbered |
+| P-23| 1-byte L3 frame on a transport with MIN_FRAME 6 B       | delivered: its DATA PDU is 4+3+2 = 9 B ≥ MIN_FRAME; no minimum-frame rejection left in L2 |
 | P-24| Default transport limits (`maxInFlight` W, `peerTurnaroundMs` 0) | every frame starts as queued; the sequence of transmissions is the unpaced one |
 | P-25| `maxInFlight` 1, frames queued back-to-back (and through the backlog) | a frame is handed over only after the one before is ACKed, whole and oldest first |
 | P-26| `peerTurnaroundMs` (3 ms in the test) after an ACK or NAK | next frame and NAK-listed fragment handed over 3 ms later, not 1 ms before; also across the `millis()` roll-over |
 | P-27| Pending frame, no ACK for the frame before it          | nothing on air while that frame climbs the ladder; starts only once it is DROPPED, its timers armed then |
 | P-28| Send-failure flag with no STARTED frame; NAK for a pending frame | no retry charged, nothing sent |
 | P-29| L3 lengths 2..512 B on FLRC under air loss both ways   | delivered once, byte-exact, every PDU 6..127 B, `meta_conflict` 0 |
-| P-30| 122-byte and 123-byte fragments interleaved, last fragment first | delivered byte-exact; a last fragment before any full one is not stored; `meta_conflict` 0 |
+| P-30| WITHDRAWN in v2 (was: 122-byte and 123-byte fragments interleaved, the two v1 budgets; last fragment first) | one budget per transport now; a last fragment that arrives before any full one is P-05 (accepted, not stored, re-requested) |
 | P-31| Sender restarts mid-stream (resync, §5.4) | stale/overflow RETRY fragments are re-ACKed, sender re-keys; delivered without resetting the receiver (residuals: cum ≤ W frames retired as delivered; cum = 65529 window-edge loss) |
 | P-32| Resync ACK: stale or overflow fragment with RETRY set | ACK, never the empty NAK; when the fragment is ≥ W behind `rcv_cum`, slots are freed and the bitmap is empty; `rx_stale`/`rx_window_overflow` still count |
+| P-33| `l2Crc16` golden vectors (generated, never typed)     | every vector matches the generator output (Appendix A); check value of "123456789" = 0x29B1 |
+| P-34| Single-bit error in a PDU (header, payload or trailer) | dropped at decode, `rx_crc_fail++`; no other counter or state changes |
+| P-35| PDU with valid CRC but `ver` != 2                     | dropped (`ver_drop++`) |
+| P-36| Complete slot whose trailer does not match            | not delivered, never in the ACK bitmap (also out of order), baseline not set before the first delivery, `rx_frame_fail++`, every fragment received again; a persistent failure is dropped by the sender after its retries and the next frame delivers after slot GC |
+| P-37| Trailer stripping at delivery                         | the host receives exactly the L3 frame, L bytes, without its trailer |
+| P-38| Sizes and budgets (v2)                                | ACK 6, empty NAK 6, NAK 6+3k; budget = MTU − 6 (244/121); a 512-byte frame is 5 fragments on FLRC and 3 on ESP-NOW; the largest PDU fits the transport frame; no padding forms; no minimum-frame rules left in L2 |
 
 ---
 
@@ -626,6 +688,8 @@ test/test_hdlc_golden/golden/)
 
 `test/test_hdlc_golden/golden/generate.py` (stdlib only). Run on any host; commit the
 emitted `.txt` files. Tests MUST load these, never hand-type CRCs.
+Protocol v2: the generator also emits the `l2Crc16` golden vectors
+(P-33), with `binascii.crc_hqx`, independent of the firmware's own loop.
 
 ```python
 #!/usr/bin/env python3
@@ -675,6 +739,50 @@ for payload in (b"", b"\x7E\x7D\x11\x22", b"hello flrnode",
                 b'{"cmd":"stats"}\n'):
     assert unescape(escape(payload)) == payload
 assert unescape(b"\x7D\x5E\x7D\x5D") == b"\x7E\x7D"
+
+# ---- protocol v2 CRC vectors (P-33) ----
+# CRC-16/CCITT-FALSE == binascii.crc_hqx(x, 0xFFFF): bitwise, poly
+# 0x1021, init 0xFFFF, no reflection, no xorout. These lines are the
+# native tests' only CRC source; never hand-type one.
+import binascii
+
+def crc16(b: bytes) -> int:
+    return binascii.crc_hqx(b, 0xFFFF)
+
+# Frozen check values: cross-check the generator itself.
+_checks = [
+    (b"", 0xFFFF),
+    (b"A", 0xB915),
+    (b"123456789", 0x29B1),
+    (b"1234567890", 0x3218),
+    (b"\x00\x00\x00\x00", 0x84C0),
+    (b"\xff\xff\xff\xff", 0x1D0F),
+    (b"\x00", 0xE1F0),
+    (b"hello, flrnode", 0xA721),
+    (bytes(range(246)), 0x2681),   # 246 bytes 00..F5
+    (b"\xA5", 0x04BF),
+]
+for x, want in _checks:
+    got = crc16(x)
+    assert got == want, f"crc16({x[:12]!r}) = {got:#06x}, want {want:#06x}"
+
+# ver-2 PDU bodies with their trailers (frozen spec vectors).
+_pdus = [
+    ("ack_77_a5",   bytes.fromhex("90004DA5")),
+    ("ack_12345_0", bytes.fromhex("90303900")),
+    ("nak_empty",   bytes.fromhex("A0000000")),
+    ("nak_1",       bytes.fromhex("A0000000000201")),
+    ("nak_2",       bytes.fromhex("A0000000010207030401")),
+    ("data_retry",  bytes.fromhex("81414213AABB")),
+    ("data_zero",   bytes.fromhex("800102130000")),
+]
+lines = ["# raw crc16 vectors: <hex-data>,<hex-crc>; crc = crc_hqx(x, 0xFFFF)"]
+for x, _ in _checks:
+    lines.append(f"{x.hex()},{crc16(x):04X}")
+lines.append("# ver-2 PDU bodies + trailers: <name>,<hex-body>,<hex-trailer>")
+for name, body in _pdus:
+    lines.append(f"{name},{body.hex()},{crc16(body):04X}")
+(OUT / "l2crc.txt").write_text("\n".join(lines) + "\n")
 print("golden vectors written")
 ```
 
@@ -692,10 +800,13 @@ print("golden vectors written")
 | PEER_TURNAROUND| 0 / 1 ms | wait after an ACK or NAK from the peer: ESP-NOW / FLRC (§5.1) |
 | T_NAK_AGE      | 25 ms    | aged NAK trigger (§5.3)        |
 | T_slot_gc      | 5 s      | receiver slot GC               |
-| MTU (ESP-NOW)  | 250 B    | 246 B payload/frag             |
-| MTU (FLRC)     | 127 B    | 123 B payload/frag             |
-| MIN_FRAME FLRC | 6 B      | shorter frames lost on air (§6) |
-| L2_PADDED_LEN  | 6 B      | padded ACK / empty NAK (§5.2, §5.3) |
+| CRC-16         | CCITT-FALSE | poly 0x1021, init 0xFFFF, no reflection, xorout 0; check "123456789" = 0x29B1 (§4) |
+| PDU overhead   | 6 B      | 4 B header + 2 B CRC; every PDU ≥ 6 B |
+| PDU sizes      | DATA 6+n / ACK 6 / NAK 6+3k | k ≤ 4, NAK ≤ 18 B (§4) |
+| Frame trailer  | 2 B      | CRC-16 over the L3 frame; wire frame = L+2 (§4) |
+| MTU (ESP-NOW)  | 250 B    | 244 B payload/frag (budget = MTU − 6) |
+| MTU (FLRC)     | 127 B    | 121 B payload/frag (budget = MTU − 6) |
+| MIN_FRAME FLRC | 6 B      | shorter frames lost on air; transport refusal only — smallest L2 PDU is 7 B (§6) |
 | PEERS_MAX      | 8        | LRU                            |
 | SEQ_SENTINEL   | 0        | never used                     |
 

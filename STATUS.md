@@ -651,3 +651,36 @@ hardware):
   wire), the designed behaviour.
   Boards left on the main build at 260 kbps; gate PASS at the end of
   the round.
+- 2026-12-05 (protocol v2: CRC-16 on every PDU and on every frame; the
+  owner approved it after the altered frame of the entry above).
+  Design, normative in docs/protocol.md v2 and reviewed before it was
+  written: CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, check value
+  0x29B1, bitwise `l2Crc16`) as a 2-byte big-endian trailer on every
+  PDU (DATA 6+n, ACK 6, NAK 6+3k) and as the last 2 bytes of every L3
+  frame before fragmentation (wire frame L+2; budget = MTU - 6: FLRC
+  121, ESP-NOW 244; a 512-byte frame is 5 fragments on FLRC and 3 on
+  ESP-NOW; about 2.3% more bytes on air for RNS-sized frames). ver = 2
+  with no dual path: a v1 node and a v2 node never talk and never
+  corrupt each other, so both ends are flashed together (signature of a
+  mixed pair: the v2 side counts rx_crc_fail while rx_frags stays 0).
+  The reassembler verifies the trailer the moment the last fragment
+  lands, before anything reports the frame: a failure delivers nothing,
+  never enters the ACK bitmap, counts rx_frame_fail and restarts the
+  slot empty; the existing gap and aged NAKs bring the fragments back,
+  with no new ARQ state. On delivery the host gets exactly L bytes.
+  Two counters join the stats schema after rx_window_overflow:
+  rx_crc_fail and rx_frame_fail (20 keys). Withdrawn with v2: the
+  padded ACK and empty NAK, both L2 minimum-frame rules, and matrix row
+  P-30 (the two v1 budgets it interleaved no longer exist). Rows P-03,
+  P-15, P-21, P-23 rewritten, P-22 withdrawn, P-33 to P-38 added.
+  The first design verified the trailer only when a frame reached the
+  head of the window. The review found that a frame completing out of
+  order is already in the ACK bitmap at that point and retired by the
+  sender, so a rejection at the head could never be retransmitted: the
+  check moved to completion.
+  Implemented with the tests written first. Native: 206 cases in the
+  two native environments, all green; the 12 environments build; the
+  host suite passes 69 tests. Two bench-only build flags inject faults
+  for the hardware check (TEST-CHECKLIST step 5):
+  -DFLR_FAULT_PDU_CRC_EVERY and -DFLR_FAULT_FRAME_CRC_EVERY. Bench
+  results follow in the next entry.
